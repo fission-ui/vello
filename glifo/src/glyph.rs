@@ -33,7 +33,7 @@ use core::ops::RangeInclusive;
 use core_maths::CoreFloat as _;
 use hashbrown::hash_map::{Entry, RawEntryMut};
 use hashbrown::{Equivalent, HashMap};
-use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapStrikes, Origin};
+use skrifa::bitmap::{BitmapData, BitmapFormat, Origin};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlineGlyphFormat};
 use skrifa::outline::{HintingInstance, HintingOptions, OutlinePen};
@@ -41,10 +41,11 @@ use skrifa::raw::TableProvider;
 use skrifa::{FontRef, OutlineGlyphCollection};
 use skrifa::{GlyphId, MetadataProvider};
 use smallvec::SmallVec;
-use vello_common::paint::PaintType;
+use vello_common::draw::FillDraw;
+use vello_common::paint::{BrushRef, PaintRef};
 
 /// Positioned glyph.
-#[derive(Copy, Clone, Default, Debug)]
+#[derive(Copy, Clone, Default, Debug, PartialEq)]
 pub struct Glyph {
     /// The font-specific identifier for this glyph.
     ///
@@ -57,16 +58,153 @@ pub struct Glyph {
     pub y: f32,
 }
 
+/// Information about glyphs that rendered as blank in a glyph run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphRenderError {
+    /// The first glyph that could not be rendered.
+    pub first_skipped: SkippedGlyph,
+    /// Total number of glyphs that could not be rendered.
+    pub skipped_count: usize,
+}
+
+impl core::fmt::Display for GlyphRenderError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{} glyph{} could not be rendered (first skipped at index {}: {:?})",
+            self.skipped_count,
+            if self.skipped_count == 1 { "" } else { "s" },
+            self.first_skipped.index,
+            self.first_skipped.reason,
+        )
+    }
+}
+
+impl core::error::Error for GlyphRenderError {}
+
+/// The first skipped glyph in a glyph run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkippedGlyph {
+    /// Zero-based index in the supplied glyph iterator.
+    pub index: usize,
+    /// The glyph that could not be rendered.
+    pub glyph: Glyph,
+    /// Why the glyph could not be rendered.
+    pub reason: GlyphSkipReason,
+}
+
+/// Why a glyph rendered as blank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GlyphSkipReason {
+    /// The glyph has PNG bitmap data, but PNG support is disabled.
+    PngSupportDisabled,
+    /// The glyph has PNG bitmap data, and the [`BitmapGlyphProvider`] is still preparing its
+    /// image ([`BitmapGlyphImage::Pending`]).
+    BitmapPending,
+    /// The glyph has bitmap data in a format that is not supported.
+    UnsupportedBitmapFormat,
+    /// The glyph's PNG bitmap data could not be decoded.
+    BitmapDecodeFailed,
+    /// No renderable color, bitmap, or outline representation was found.
+    NoRenderableRepresentation,
+}
+
+/// Supplies the decoded images of PNG bitmap glyphs.
+///
+/// This lets a host draw PNG bitmap glyphs without the `png` feature, for example with a
+/// platform image decoder, or reuse images it has already decoded. Glifo asks the provider
+/// before decoding a PNG itself, and positions, scales and caches the returned image in the
+/// glyph atlas exactly like one it decoded. Glyphs that are already in the atlas are not
+/// requested again.
+///
+/// The provider is called while the glyph run is drawn. A host that decodes asynchronously
+/// can record the requests it cannot answer yet, return [`BitmapGlyphImage::Pending`], and
+/// draw again once the images are ready. Pending glyphs that have an outline are drawn from
+/// it without an error, so a host that draws only once, for example for an export, should
+/// supply every image instead of returning `Pending`.
+///
+/// This is implemented for closures with the signature of [`png_image`](Self::png_image).
+pub trait BitmapGlyphProvider {
+    /// Returns the decoded image for `request`, or why it can't be supplied now.
+    fn png_image(&self, request: &BitmapGlyphRequest<'_>) -> BitmapGlyphImage;
+}
+
+impl<F> BitmapGlyphProvider for F
+where
+    F: Fn(&BitmapGlyphRequest<'_>) -> BitmapGlyphImage + ?Sized,
+{
+    fn png_image(&self, request: &BitmapGlyphRequest<'_>) -> BitmapGlyphImage {
+        self(request)
+    }
+}
+
+/// The answer of a [`BitmapGlyphProvider`] to a [`BitmapGlyphRequest`].
+#[derive(Clone, Debug)]
+pub enum BitmapGlyphImage {
+    /// The decoded image, which must have the pixel size of the PNG image in
+    /// [`BitmapGlyphRequest::png_data`].
+    Ready(Arc<Pixmap>),
+    /// The image is being prepared and can be supplied on a later draw.
+    ///
+    /// Glifo doesn't decode the PNG itself. Until the image is supplied, the glyph is drawn
+    /// from its outline, which is not cached in the glyph atlas, or reported with
+    /// [`GlyphSkipReason::BitmapPending`] if it has none.
+    Pending,
+    /// The provider won't supply the image.
+    ///
+    /// Glifo handles the glyph as if there were no provider: it decodes the PNG itself with
+    /// the `png` feature, and otherwise draws the glyph from its outline or reports it with
+    /// [`GlyphSkipReason::PngSupportDisabled`].
+    Unavailable,
+}
+
+/// A request to a [`BitmapGlyphProvider`] for the image of a PNG bitmap glyph.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct BitmapGlyphRequest<'a> {
+    /// Identifies the image.
+    pub key: BitmapGlyphKey,
+    /// The PNG data stored in the font.
+    pub png_data: &'a [u8],
+}
+
+/// Identifies the image of a glyph in a bitmap strike of a font.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct BitmapGlyphKey {
+    /// The ID of the font data's [`Blob`](crate::peniko::Blob).
+    pub font_id: u64,
+    /// The index of the font in its font data.
+    pub font_index: u32,
+    /// The glyph ID.
+    pub glyph_id: u32,
+    /// The size of the strike, in pixels per em.
+    pub ppem: u16,
+}
+
+/// A borrowed [`BitmapGlyphProvider`], wrapped so that glyph runs can implement `Debug`.
+#[derive(Clone, Copy)]
+struct BitmapProviderRef<'a>(&'a dyn BitmapGlyphProvider);
+
+impl Debug for BitmapProviderRef<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.write_str("BitmapGlyphProvider")
+    }
+}
+
 /// Synthetic embolden settings for a glyph run.
 #[derive(Clone, Copy, Debug)]
 pub struct FontEmbolden {
-    /// Synthetic embolden amount.
+    /// Synthetic embolden amount per side, in pixels at the run's font size.
+    ///
+    /// Like the glyph outlines, the amount is scaled by the run transform.
     pub amount: Diagonal2,
     /// Join style used when expanding outlines.
     pub join: Join,
     /// Miter limit used when expanding outlines.
     pub miter_limit: f64,
-    /// Tolerance used when expanding outlines.
+    /// Tolerance used when expanding outlines, in the same units as `amount`.
     pub tolerance: f64,
 }
 
@@ -158,8 +296,8 @@ pub(crate) struct PreparedGlyph<'a> {
     /// Cache key for renderers that implement glyph caching.
     /// This is `Some` for glyphs that can be cached, `None` otherwise.
     ///
-    /// For COLR glyphs, `context_color` is extracted from the renderer's
-    /// current paint during cache key creation.
+    /// For COLR glyphs, `context_color` is extracted from the glyph run's
+    /// paint during cache key creation.
     pub(crate) cache_key: Option<GlyphCacheKey>,
 }
 
@@ -239,6 +377,19 @@ pub struct GlyphPrepCache {
 }
 
 impl GlyphPrepCache {
+    /// Creates empty caches whose hint cache uses the given configuration.
+    pub fn with_hint_cache_config(config: HintCacheConfig) -> Self {
+        Self {
+            hinting_cache: HintCache::with_config(config),
+            ..Self::default()
+        }
+    }
+
+    /// Returns the configuration of the hint cache.
+    pub fn hint_cache_config(&self) -> &HintCacheConfig {
+        self.hinting_cache.config()
+    }
+
     /// Borrow this cache bundle mutable for glyph run construction.
     pub fn as_mut(&mut self) -> GlyphPrepCacheMut<'_> {
         GlyphPrepCacheMut {
@@ -307,12 +458,23 @@ pub trait GlyphRunBackend<'a>: Sized {
     fn atlas_cache(self, enabled: bool) -> Self;
 
     /// Fill the given glyph sequence using the configured builder state.
-    fn fill_glyphs<Glyphs>(self, run: GlyphRun<'a>, glyphs: Glyphs)
+    ///
+    /// Returns an error if at least one glyph failed to render properly. All
+    /// unaffected glyphs are still rendered when an error is returned.
+    fn fill_glyphs<Glyphs>(self, run: GlyphRun<'a>, glyphs: Glyphs) -> Result<(), GlyphRenderError>
     where
         Glyphs: Iterator<Item = Glyph> + Clone;
 
-    /// Stroke the given glyph sequence using the configured builder state.
-    fn stroke_glyphs<Glyphs>(self, run: GlyphRun<'a>, glyphs: Glyphs)
+    /// Stroke the given glyph sequence with `stroke` using the configured builder state.
+    ///
+    /// Returns an error if at least one glyph failed to render properly. All
+    /// unaffected glyphs are still rendered when an error is returned.
+    fn stroke_glyphs<Glyphs>(
+        self,
+        run: GlyphRun<'a>,
+        stroke: &kurbo::Stroke,
+        glyphs: Glyphs,
+    ) -> Result<(), GlyphRenderError>
     where
         Glyphs: Iterator<Item = Glyph> + Clone;
 
@@ -342,13 +504,28 @@ pub struct GlyphRunRenderer<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> {
 
 impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Glyphs> {
     /// Fills the glyphs with the current configuration.
-    pub fn fill_glyphs(&mut self, renderer: &mut impl crate::GlyphRenderer) {
-        self.draw_glyphs(Style::Fill, renderer);
+    ///
+    /// Returns an error if at least one glyph failed to render properly. All
+    /// unaffected glyphs are still rendered when an error is returned.
+    pub fn fill_glyphs(
+        &mut self,
+        renderer: &mut impl crate::GlyphRenderer,
+    ) -> Result<(), GlyphRenderError> {
+        self.draw_glyphs(None, renderer)
     }
 
-    /// Strokes the glyphs with the current configuration.
-    pub fn stroke_glyphs(&mut self, renderer: &mut impl crate::GlyphRenderer) {
-        self.draw_glyphs(Style::Stroke, renderer);
+    /// Strokes the glyphs with `stroke`.
+    ///
+    /// Returns an error if at least one glyph failed to render properly. All
+    /// unaffected glyphs are still rendered when an error is returned.
+    pub fn stroke_glyphs(
+        &mut self,
+        stroke: &kurbo::Stroke,
+        renderer: &mut impl crate::GlyphRenderer,
+    ) -> Result<(), GlyphRenderError> {
+        let mut stroke = stroke.clone();
+        stroke.width *= self.stroke_adjustment();
+        self.draw_glyphs(Some(&stroke), renderer)
     }
 
     /// Core rendering loop shared by [`fill_glyphs`](Self::fill_glyphs) and
@@ -358,25 +535,40 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
     /// The first matching representation wins. Within each branch the atlas cache
     /// is checked before falling through to the slow path (rasterization / path
     /// construction).
-    fn draw_glyphs(&mut self, style: Style, renderer: &mut impl crate::GlyphRenderer) {
+    fn draw_glyphs(
+        &mut self,
+        stroke: Option<&kurbo::Stroke>,
+        renderer: &mut impl crate::GlyphRenderer,
+    ) -> Result<(), GlyphRenderError> {
+        let style = if stroke.is_some() {
+            Style::Stroke
+        } else {
+            Style::Fill
+        };
+        let paint = self.prepared_run.paint;
         let font_ref = self.prepared_run.font.as_skrifa();
 
         let outlines = font_ref.outline_glyphs();
         let color_glyphs = font_ref.color_glyphs();
         let bitmaps = font_ref.bitmap_strikes();
+        let is_apple_color_emoji = bitmaps.format() == Some(BitmapFormat::Sbix)
+            && font_ref
+                .localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME)
+                .any(|name| name.chars().eq("AppleColorEmoji".chars()));
 
         let mut outline_cache_session = OutlineCacheSession::new(
             self.outline_cache,
             VarLookupKey::new(self.prepared_run.normalized_coords),
         );
+        let scene_paint_transform = self.prepared_run.transform * paint.transform;
         let PreparedGlyphRun {
             draw_props,
-            scene_paint_transform,
-            run_size: _,
+            run_size,
             font_info,
             font_embolden,
             normalized_coords,
             hinting_instance,
+            bitmap_provider,
             ..
         } = self.prepared_run;
 
@@ -393,14 +585,24 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
             && style == Style::Fill
             // We use image tinting to color cached glyphs, which is not 
             // supported for complex paints.
-            && matches!(renderer.current_paint(), PaintType::Solid(_));
+            && matches!(paint.brush, BrushRef::Solid(_));
 
-        let context_color = renderer.get_context_color();
+        let context_color = crate::renderer::context_color(paint);
         let context_color_packed = pack_color(context_color);
         let scale_props =
             GlyphScaleProperties::new(draw_props.font_size, font_info.upem, hinted, style);
+        let font_embolden = scale_props.embolden_in_cache_units(font_embolden, run_size);
+        // Without `png`, the outline of a PNG bitmap glyph is only a fallback, and finding it
+        // in the atlas first would keep a provider from being asked for the image.
+        let speculate_outline = cfg!(feature = "png")
+            || !matches!(
+                bitmaps.format(),
+                Some(BitmapFormat::Sbix | BitmapFormat::Cbdt)
+            );
 
-        for glyph in self.glyph_iterator.clone() {
+        let mut first_skipped = None;
+        let mut skipped_count = 0;
+        for (index, glyph) in self.glyph_iterator.clone().enumerate() {
             // TODO: Add a mechanism such that glyphs that are completely outside of the viewport
             // (especially for more expensive COLR glyphs), we don't do any processing in the
             // first place and cull them.
@@ -436,11 +638,13 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                     normalized_coords,
                 )
             });
-            if let Some(ref key) = outline_cache_key
+            if speculate_outline
+                && let Some(ref key) = outline_cache_key
                 && let Some(cached_slot) = self.atlas_cacher.get(key)
             {
                 render_cached_glyph(
                     renderer,
+                    paint,
                     cached_slot,
                     outline_transform,
                     CachedGlyphType::Outline,
@@ -494,6 +698,7 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                     );
                     render_cached_glyph(
                         renderer,
+                        paint,
                         cached_slot,
                         outline_transform,
                         CachedGlyphType::Colr(area),
@@ -516,15 +721,18 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                     relative_paint_transform: Affine::IDENTITY,
                     cache_key,
                 };
-                match style {
-                    Style::Fill => fill_glyph(
+                match stroke {
+                    None => fill_glyph(
                         renderer,
+                        paint,
                         prepared_glyph,
                         &mut self.atlas_cacher,
                         &mut outline_cache_session,
                     ),
-                    Style::Stroke => stroke_glyph(
+                    Some(stroke) => stroke_glyph(
                         renderer,
+                        paint,
+                        stroke,
                         prepared_glyph,
                         &mut self.atlas_cacher,
                         &mut outline_cache_session,
@@ -534,34 +742,34 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
             }
 
             // ── Bitmap Glyphs ────────────────────────────────────────────
-            let bitmap_data: Option<(skrifa::bitmap::BitmapGlyph<'_>, Pixmap)> = bitmaps
+            let mut bitmap_unavailable_reason = None;
+            let bitmap_glyph = bitmaps
                 .glyph_for_size(Size::new(draw_props.font_size), glyph_id)
-                .and_then(|g| match g.data {
-                    #[cfg(feature = "png")]
-                    BitmapData::Png(data) => Pixmap::from_png(std::io::Cursor::new(data))
-                        .ok()
-                        .map(|d| (g, d)),
-                    #[cfg(not(feature = "png"))]
-                    BitmapData::Png(_) => None,
+                .and_then(|bitmap_glyph| match bitmap_glyph.data {
+                    BitmapData::Png(png_data) => Some((bitmap_glyph, png_data)),
                     // The others are not worth implementing for now (unless we can find a test case),
                     // they should be very rare.
-                    BitmapData::Bgra(_) => None,
-                    BitmapData::Mask(_) => None,
+                    BitmapData::Bgra(_) | BitmapData::Mask(_) => {
+                        bitmap_unavailable_reason = Some(GlyphSkipReason::UnsupportedBitmapFormat);
+                        None
+                    }
                 });
 
-            if let Some((bitmap_glyph, pixmap)) = bitmap_data {
+            if let Some((bitmap_glyph, png_data)) = bitmap_glyph {
                 // Bitmaps use the strike's own ppem, not the run's, because the
                 // image was pre-rendered at that specific size.
                 let bitmap_ppem = bitmap_glyph.ppem_x;
-                let outline_transform = calculate_bitmap_transform(
-                    glyph,
-                    &pixmap,
-                    draw_props,
-                    draw_props.font_size,
-                    font_info.upem,
-                    &bitmap_glyph,
-                    &bitmaps,
-                );
+                let bitmap_transform = |height| {
+                    calculate_bitmap_transform(
+                        glyph,
+                        height,
+                        draw_props,
+                        draw_props.font_size,
+                        font_info.upem,
+                        &bitmap_glyph,
+                        is_apple_color_emoji,
+                    )
+                };
 
                 // Bitmaps are not hinted and have no sub-pixel offset or
                 // context color; variation coords are irrelevant for fixed strikes.
@@ -582,51 +790,90 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                     var_coords: SmallVec::new(),
                 });
 
+                // A cache hit needs no decoded image: the slot has the same size as the
+                // pixmap it was filled from.
                 if let Some(ref key) = cache_key
                     && let Some(cached_slot) = self.atlas_cacher.get(key)
                 {
                     render_cached_glyph(
                         renderer,
+                        paint,
                         cached_slot,
-                        outline_transform,
+                        bitmap_transform(cached_slot.height),
                         CachedGlyphType::Bitmap,
                     );
                     continue;
                 }
 
-                // Cache miss — wrap the decoded pixmap for rendering.
-                let glyph_type = create_bitmap_glyph(pixmap);
-
-                let prepared_glyph = PreparedGlyph {
-                    glyph_type,
-                    outline_transform,
-                    relative_paint_transform: Affine::IDENTITY,
-                    cache_key,
+                // Cache miss — decode the bitmap and wrap it for rendering.
+                let key = BitmapGlyphKey {
+                    font_id: font_info.id,
+                    font_index: font_info.index,
+                    glyph_id: glyph.id,
+                    ppem: bitmap_glyph.ppem_y as u16,
                 };
-                match style {
-                    Style::Fill => fill_glyph(
-                        renderer,
-                        prepared_glyph,
-                        &mut self.atlas_cacher,
-                        &mut outline_cache_session,
-                    ),
-                    Style::Stroke => stroke_glyph(
-                        renderer,
-                        prepared_glyph,
-                        &mut self.atlas_cacher,
-                        &mut outline_cache_session,
-                    ),
+                match decode_png_glyph(png_data, key, bitmap_provider) {
+                    Ok(pixmap) => {
+                        let outline_transform = bitmap_transform(pixmap.height());
+                        let glyph_type = create_bitmap_glyph(pixmap);
+
+                        let prepared_glyph = PreparedGlyph {
+                            glyph_type,
+                            outline_transform,
+                            relative_paint_transform: Affine::IDENTITY,
+                            cache_key,
+                        };
+                        match stroke {
+                            None => fill_glyph(
+                                renderer,
+                                paint,
+                                prepared_glyph,
+                                &mut self.atlas_cacher,
+                                &mut outline_cache_session,
+                            ),
+                            Some(stroke) => stroke_glyph(
+                                renderer,
+                                paint,
+                                stroke,
+                                prepared_glyph,
+                                &mut self.atlas_cacher,
+                                &mut outline_cache_session,
+                            ),
+                        }
+                        continue;
+                    }
+                    Err(reason) => bitmap_unavailable_reason = Some(reason),
                 }
-                continue;
             }
 
             // ── Outline Glyphs ──────────────────────────────────────────
             // Transform and cache key were already computed at the top of the
             // loop for the speculative check. Reuse them here on a cache miss.
+            if !speculate_outline
+                && let Some(ref key) = outline_cache_key
+                && let Some(cached_slot) = self.atlas_cacher.get(key)
+            {
+                render_cached_glyph(
+                    renderer,
+                    paint,
+                    cached_slot,
+                    outline_transform,
+                    CachedGlyphType::Outline,
+                );
+                continue;
+            }
 
             // Cache miss — fetch the outline from skrifa (expensive: parses font
             // tables), then build the path. Deferred to here so cache hits skip it.
             let Some(outline) = outlines.get(glyph_id) else {
+                let reason = bitmap_unavailable_reason
+                    .unwrap_or(GlyphSkipReason::NoRenderableRepresentation);
+                first_skipped.get_or_insert(SkippedGlyph {
+                    index,
+                    glyph,
+                    reason,
+                });
+                skipped_count += 1;
                 continue;
             };
 
@@ -644,32 +891,46 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
 
             let relative_paint_transform = outline_draw_transform.inverse() * scene_paint_transform;
 
+            // A provider may supply the missing PNG image on a later draw, which would not ask
+            // for it again if it found the outline in the atlas first.
+            let png_pending = bitmap_unavailable_reason == Some(GlyphSkipReason::BitmapPending);
             let prepared_glyph = PreparedGlyph {
                 glyph_type,
                 outline_transform,
                 relative_paint_transform,
-                cache_key: outline_cache_key,
+                cache_key: outline_cache_key.filter(|_| !png_pending),
             };
-            match style {
-                Style::Fill => fill_glyph(
+            match stroke {
+                None => fill_glyph(
                     renderer,
+                    paint,
                     prepared_glyph,
                     &mut self.atlas_cacher,
                     &mut outline_cache_session,
                 ),
-                Style::Stroke => stroke_glyph(
+                Some(stroke) => stroke_glyph(
                     renderer,
+                    paint,
+                    stroke,
                     prepared_glyph,
                     &mut self.atlas_cacher,
                     &mut outline_cache_session,
                 ),
             }
         }
+
+        match first_skipped {
+            Some(first_skipped) => Err(GlyphRenderError {
+                first_skipped,
+                skipped_count,
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Return the scaling factor that should be applied to the stroke width when stroking this
     /// glyph run.
-    pub fn stroke_adjustment(&self) -> f64 {
+    fn stroke_adjustment(&self) -> f64 {
         let run_size = self.prepared_run.run_size;
 
         if run_size == 0.0 {
@@ -696,9 +957,11 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
         buffer: f32,
         renderer: &mut impl crate::DrawSink,
     ) {
+        let paint = self.prepared_run.paint;
+        let transform = self.prepared_run.transform;
         self.decoration_spans(x_range, baseline_y, offset, size, buffer)
             .for_each(|rect| {
-                renderer.fill_rect(&rect);
+                renderer.fill(FillDraw::new(rect, paint).with_transform(transform));
             });
     }
 
@@ -734,6 +997,8 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
             hinting_instance.is_some(),
             Style::Fill,
         );
+        let font_embolden =
+            scale_props.embolden_in_cache_units(font_embolden, self.prepared_run.run_size);
         let outline_to_nominal_scale =
             f64::from(self.prepared_run.run_size / scale_props.cache_size);
         let outline_transform = self
@@ -762,7 +1027,7 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
         // Collect and merge exclusion zones from all glyphs.
         let exclusions = &mut self.underline_span_cache;
         // We `drain` this when creating the iterator, but just in case...
-        exclusions.truncate(0);
+        exclusions.clear();
 
         for glyph in self.glyph_iterator.clone() {
             // TODO: skip ink for color and bitmap glyphs
@@ -780,6 +1045,10 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                 hinting_instance,
             );
 
+            let glyph_dy = f64::from(glyph.y) - f64::from(baseline_y);
+            let band_y0 = layout_y0 - glyph_dy;
+            let band_y1 = layout_y1 - glyph_dy;
+
             // If the glyph's bounding box doesn't intersect the underline at all, we don't need to calculate
             // intersections. This saves a lot of time, since most glyphs don't have descenders.
             //
@@ -796,21 +1065,21 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                     f + bx0.max(bx1) + dy0.max(dy1),
                 )
             };
-            if y_max < layout_y0 || y_min > layout_y1 {
+            if y_max < band_y0 || y_min > band_y1 {
                 continue;
             }
 
             let mut rect = Rect {
                 x0: f64::INFINITY,
                 x1: f64::NEG_INFINITY,
-                y0: layout_y0,
-                y1: layout_y1,
+                y0: band_y0,
+                y1: band_y1,
             };
 
             for seg in cached.path.segments() {
                 // Transform the segment to layout space
                 let seg = outline_transform * seg;
-                expand_rect_with_segment(&mut rect, seg, layout_y0..=layout_y1);
+                expand_rect_with_segment(&mut rect, seg, band_y0..=band_y1);
             }
 
             // Add glyph position and buffer, then clip to decoration x-range
@@ -858,7 +1127,7 @@ pub struct GlyphRunBuilder<'a, B> {
 
 impl<'a, B> GlyphRunBuilder<'a, B> {
     /// Creates a new builder for drawing glyphs with a pre-bound backend.
-    pub fn new(font: FontData, transform: Affine, paint_transform: Affine, backend: B) -> Self {
+    pub fn new(font: FontData, transform: Affine, paint: PaintRef<'a>, backend: B) -> Self {
         Self {
             // Note: This needs to be kept in sync with the default in vello_common!
             run: GlyphRun {
@@ -866,10 +1135,11 @@ impl<'a, B> GlyphRunBuilder<'a, B> {
                 font_size: 16.0,
                 font_embolden: FontEmbolden::default(),
                 transform,
-                scene_paint_transform: transform * paint_transform,
+                paint,
                 glyph_transform: None,
                 hint: true,
                 normalized_coords: &[],
+                bitmap_provider: None,
             },
             backend,
         }
@@ -906,6 +1176,15 @@ impl<'a, B> GlyphRunBuilder<'a, B> {
     /// Set normalized variation coordinates for variable fonts.
     pub fn normalized_coords(mut self, coords: &'a [NormalizedCoord]) -> Self {
         self.run.normalized_coords = bytemuck::cast_slice(coords);
+        self
+    }
+
+    /// Set the provider that is asked for the images of PNG bitmap glyphs.
+    ///
+    /// Runs that share a glyph atlas should use providers that return the same images, since
+    /// the atlas keeps the image that was drawn first.
+    pub fn bitmap_provider(mut self, provider: &'a dyn BitmapGlyphProvider) -> Self {
+        self.run.bitmap_provider = Some(BitmapProviderRef(provider));
         self
     }
 }
@@ -950,21 +1229,31 @@ where
     }
 
     /// Fill the glyphs using the current settings.
-    pub fn fill_glyphs<Glyphs>(self, glyphs: Glyphs)
+    ///
+    /// Returns an error if at least one glyph failed to render properly. All
+    /// unaffected glyphs are still rendered when an error is returned.
+    pub fn fill_glyphs<Glyphs>(self, glyphs: Glyphs) -> Result<(), GlyphRenderError>
     where
         Glyphs: Iterator<Item = Glyph> + Clone,
     {
         let GlyphRunBuilder { run, backend } = self;
-        backend.fill_glyphs(run, glyphs);
+        backend.fill_glyphs(run, glyphs)
     }
 
-    /// Stroke the glyphs using the current settings.
-    pub fn stroke_glyphs<Glyphs>(self, glyphs: Glyphs)
+    /// Stroke the glyphs with `stroke` using the current settings.
+    ///
+    /// Returns an error if at least one glyph failed to render properly. All
+    /// unaffected glyphs are still rendered when an error is returned.
+    pub fn stroke_glyphs<Glyphs>(
+        self,
+        stroke: &kurbo::Stroke,
+        glyphs: Glyphs,
+    ) -> Result<(), GlyphRenderError>
     where
         Glyphs: Iterator<Item = Glyph> + Clone,
     {
         let GlyphRunBuilder { run, backend } = self;
-        backend.stroke_glyphs(run, glyphs);
+        backend.stroke_glyphs(run, stroke, glyphs)
     }
 
     /// Render a decoration (e.g. underline) with skip-ink behavior.
@@ -1153,6 +1442,24 @@ impl GlyphScaleProperties {
             }
         }
     }
+
+    /// Convert embolden settings from pixels at the run's font size into the units of the
+    /// cached outline.
+    ///
+    /// The embolden amount and tolerance are in the same space as `GlyphRun::font_size`, so
+    /// emboldening scales with the run transform, like the rest of the glyph. This keeps the
+    /// result independent of whether that transform was folded into the font size.
+    fn embolden_in_cache_units(&self, embolden: FontEmbolden, run_size: f32) -> FontEmbolden {
+        if embolden.amount == Diagonal2::new(0.0, 0.0) || run_size == 0.0 {
+            return embolden;
+        }
+        let factor = f64::from(self.cache_size / run_size);
+        FontEmbolden {
+            amount: Diagonal2::new(embolden.amount.xx * factor, embolden.amount.yy * factor),
+            tolerance: embolden.tolerance * factor,
+            ..embolden
+        }
+    }
 }
 
 /// Calculate transform for outline glyphs.
@@ -1183,7 +1490,7 @@ fn calculate_outline_transform(
 ///
 /// This wraps the pixmap in a `GlyphType::Bitmap` with its display area,
 /// without any positioning information.
-fn create_bitmap_glyph(pixmap: Pixmap) -> GlyphType<'static> {
+fn create_bitmap_glyph(pixmap: Arc<Pixmap>) -> GlyphType<'static> {
     // Scale factor already accounts for ppem, so we can just draw in the size of the
     // actual image
     let area = Rect::new(
@@ -1193,10 +1500,28 @@ fn create_bitmap_glyph(pixmap: Pixmap) -> GlyphType<'static> {
         f64::from(pixmap.height()),
     );
 
-    GlyphType::Bitmap(GlyphBitmap {
-        pixmap: Arc::new(pixmap),
-        area,
-    })
+    GlyphType::Bitmap(GlyphBitmap { pixmap, area })
+}
+
+/// Decode the image of a PNG bitmap glyph, asking `provider` first.
+fn decode_png_glyph(
+    png_data: &[u8],
+    key: BitmapGlyphKey,
+    provider: Option<BitmapProviderRef<'_>>,
+) -> Result<Arc<Pixmap>, GlyphSkipReason> {
+    let request = BitmapGlyphRequest { key, png_data };
+    match provider.map(|provider| provider.0.png_image(&request)) {
+        Some(BitmapGlyphImage::Ready(pixmap)) => return Ok(pixmap),
+        Some(BitmapGlyphImage::Pending) => return Err(GlyphSkipReason::BitmapPending),
+        Some(BitmapGlyphImage::Unavailable) | None => {}
+    }
+    #[cfg(feature = "png")]
+    let decoded = Pixmap::from_png(std::io::Cursor::new(png_data))
+        .map(Arc::new)
+        .map_err(|_| GlyphSkipReason::BitmapDecodeFailed);
+    #[cfg(not(feature = "png"))]
+    let decoded = Err(GlyphSkipReason::PngSupportDisabled);
+    decoded
 }
 
 /// Calculate transform for bitmap glyphs.
@@ -1207,51 +1532,50 @@ fn create_bitmap_glyph(pixmap: Pixmap) -> GlyphType<'static> {
 /// - Bearing adjustments (outer and inner)
 /// - Origin placement (top-left vs bottom-left)
 /// - Special handling for Apple Color Emoji
+///
+/// `height` is the height of the bitmap image in pixels.
 fn calculate_bitmap_transform(
     glyph: Glyph,
-    pixmap: &Pixmap,
+    height: u16,
     draw_props: DrawProps,
     font_size: f32,
     upem: f32,
     bitmap_glyph: &skrifa::bitmap::BitmapGlyph<'_>,
-    bitmaps: &BitmapStrikes<'_>,
+    is_apple_color_emoji: bool,
 ) -> Affine {
     let x_scale_factor = font_size / bitmap_glyph.ppem_x;
     let y_scale_factor = font_size / bitmap_glyph.ppem_y;
     let font_units_to_size = font_size / upem;
 
-    // CoreText appears to special case Apple Color Emoji, adding
-    // a 100 font unit vertical offset. We do the same but only
-    // when both vertical offsets are 0 to avoid incorrect
-    // rendering if Apple ever does encode the offset directly in
-    // the font.
-    let bearing_y = if bitmap_glyph.bearing_y == 0.0 && bitmaps.format() == Some(BitmapFormat::Sbix)
-    {
-        100.0
+    // Apple applies a hardcoded shift to Apple Color Emoji, see
+    // https://wh0.github.io/2024/12/31/emoji-metrics.html
+    // and https://github.com/harfbuzz/harfbuzz/issues/2679#issuecomment-1345595425.
+    let outer_offset = if is_apple_color_emoji {
+        Vec2::new(0.0, f64::from(font_size) / 8.0)
     } else {
-        bitmap_glyph.bearing_y
+        Vec2::new(
+            f64::from(bitmap_glyph.bearing_x * font_units_to_size),
+            -f64::from(bitmap_glyph.bearing_y * font_units_to_size),
+        )
     };
 
     let origin_shift = match bitmap_glyph.placement_origin {
         Origin::TopLeft => Vec2::default(),
         Origin::BottomLeft => Vec2 {
             x: 0.,
-            y: -f64::from(pixmap.height()),
+            y: -f64::from(height),
         },
     };
 
     draw_props
         .positioned_transform(glyph)
         // Apply outer bearings.
-        .pre_translate(Vec2 {
-            x: (-bitmap_glyph.bearing_x * font_units_to_size).into(),
-            y: (bearing_y * font_units_to_size).into(),
-        })
+        .pre_translate(outer_offset)
         // Scale to pixel-space.
         .pre_scale_non_uniform(f64::from(x_scale_factor), f64::from(y_scale_factor))
         // Apply inner bearings.
         .pre_translate(Vec2 {
-            x: (-bitmap_glyph.inner_bearing_x).into(),
+            x: bitmap_glyph.inner_bearing_x.into(),
             y: (-bitmap_glyph.inner_bearing_y).into(),
         })
         .pre_translate(origin_shift)
@@ -1300,23 +1624,29 @@ fn calculate_colr_metrics<'a>(
 
     // TODO: Cache this across frames.
     let colr_info = get_colr_info(font_ref, color_glyph, location, outline_cache, font_info);
-    let bbox = color_glyph
-        // First try to get the clip bbox from the COLR table,
-        // as this one has the highest priority.
+    // First try to get the clip bbox from the COLR table, as this one has the highest priority.
+    let clip_box = color_glyph
         .bounding_box(location, Size::unscaled())
-        .map(convert_bounding_box)
+        .map(convert_bounding_box);
+    let has_clip_box = clip_box.is_some();
+    let bbox = clip_box
         // Otherwise, we use the conservative bounding box we determined before.
         .or(colr_info.bbox)
         .unwrap_or(Rect::ZERO);
 
     // Calculate the position of the rectangle that will contain the rendered pixmap in device
     // coordinates.
-    let scaled_bbox = Rect {
+    let mut scaled_bbox = Rect {
         x0: bbox.x0 * scale_factor_x,
         y0: bbox.y0 * scale_factor_y,
         x1: bbox.x1 * scale_factor_x,
         y1: bbox.y1 * scale_factor_y,
     };
+
+    // Inflate bbox to avoid conflation artifacts, see <https://github.com/linebender/vello/issues/1983>
+    if !has_clip_box && colr_info.bbox.is_some() {
+        scaled_bbox = scaled_bbox.inflate(2.0, 2.0);
+    }
 
     ColrMetrics {
         transform,
@@ -1440,8 +1770,8 @@ pub struct GlyphRun<'a> {
     font_embolden: FontEmbolden,
     /// Global transform.
     transform: Affine,
-    /// Paint transform for the glyph run in scene space.
-    scene_paint_transform: Affine,
+    /// The paint of the glyphs, relative to `transform`.
+    paint: PaintRef<'a>,
     /// Per-glyph transform. Use [`Affine::skew`] with horizontal-skew only to simulate italic
     /// text.
     glyph_transform: Option<Affine>,
@@ -1449,6 +1779,8 @@ pub struct GlyphRun<'a> {
     normalized_coords: &'a [skrifa::instance::NormalizedCoord],
     /// Controls whether font hinting is enabled.
     hint: bool,
+    /// Supplies the images of PNG bitmap glyphs.
+    bitmap_provider: Option<BitmapProviderRef<'a>>,
 }
 
 struct PreparedGlyphRun<'a> {
@@ -1486,10 +1818,13 @@ struct PreparedGlyphRun<'a> {
     // Therefore, we need to track a separate set of fields for glyph-drawing operations.
     /// Properties for turning glyph-local positions into final draw transforms.
     draw_props: DrawProps,
-    /// The original transform for the paint in scene space.
-    scene_paint_transform: Affine,
+    /// The transform of the run.
+    transform: Affine,
+    /// The paint of the run.
+    paint: PaintRef<'a>,
     normalized_coords: &'a [skrifa::instance::NormalizedCoord],
     hinting_instance: Option<&'a HintingInstance>,
+    bitmap_provider: Option<BitmapProviderRef<'a>>,
 }
 
 /// Properties for easily calculating the transform of a positioned glyph.
@@ -1649,9 +1984,11 @@ fn prepare_glyph_run<'a>(run: GlyphRun<'a>, hint_cache: &'a mut HintCache) -> Pr
             effective_transform,
             font_size: draw_font_size,
         },
-        scene_paint_transform: run.scene_paint_transform,
+        transform: run.transform,
+        paint: run.paint,
         normalized_coords: run.normalized_coords,
         hinting_instance,
+        bitmap_provider: run.bitmap_provider,
     }
 }
 
@@ -1721,45 +2058,6 @@ impl OutlinePen for OutlinePath {
 /// This allows Glifo to update its Skrifa in a patch release, and limits
 /// the need for updates only to align Skrifa versions.
 pub type NormalizedCoord = i16;
-
-/// Caches used for glyph rendering.
-///
-/// Contains renderer-agnostic caches (outline paths, hinting instances)
-/// alongside the glyph atlas bitmap cache.
-// TODO: Consider capturing cache performance metrics like hit rate, etc.
-#[derive(Debug, Default)]
-pub struct GlyphCaches {
-    /// Caches glyph outlines (paths) for reuse.
-    pub(crate) outline_cache: OutlineCache,
-    /// Caches hinting instances for reuse.
-    pub(crate) hinting_cache: HintCache,
-    /// Horizontal spans excluded from "ink-skipping" underlines. Cached to reuse one allocation.
-    pub(crate) underline_exclusions: Vec<(f64, f64)>,
-    /// Caches rasterized glyph bitmaps in atlas pages.
-    pub(crate) glyph_atlas: GlyphAtlas,
-}
-
-impl GlyphCaches {
-    /// Clears the glyph caches.
-    pub fn clear(&mut self) {
-        self.outline_cache.clear();
-        self.hinting_cache.clear();
-        self.underline_exclusions.clear();
-        self.glyph_atlas.clear();
-    }
-
-    /// Maintains the glyph caches by evicting unused cache entries.
-    ///
-    /// The `image_cache` must be the same allocator passed to
-    /// `GlyphRunBuilder::build` so that evicted entries are deallocated from
-    /// the correct allocator.
-    ///
-    /// Should be called once per scene rendering.
-    pub fn maintain(&mut self, image_cache: &mut ImageCache) {
-        self.outline_cache.maintain();
-        self.glyph_atlas.maintain(image_cache);
-    }
-}
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
 struct OutlineKey {
@@ -2038,10 +2336,27 @@ impl From<VarLookupKey<'_>> for VarKey {
     }
 }
 
-/// We keep this small to enable a simple LRU cache with a linear
-/// search. Regenerating hinting data is low to medium cost so it's fine
-/// to redo it occasionally.
-const MAX_CACHED_HINT_INSTANCES: usize = 16;
+/// Configuration for [`HintCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HintCacheConfig {
+    /// Maximum number of hinting instances kept for each outline format.
+    ///
+    /// An instance covers one combination of font, size, and variation
+    /// coordinates. Set this above the number of combinations a frame draws:
+    /// with fewer slots, the LRU order evicts each instance just before it is
+    /// needed again, so every hinted run rebuilds its instance, which costs
+    /// tens of microseconds. Instances are looked up with a linear search,
+    /// and each retains up to a few kilobytes until evicted or cleared.
+    ///
+    /// Defaults to 16. Values below 1 are treated as 1.
+    pub max_instances: usize,
+}
+
+impl Default for HintCacheConfig {
+    fn default() -> Self {
+        Self { max_instances: 16 }
+    }
+}
 
 /// Hint key for hinting instances.
 #[derive(Debug)]
@@ -2076,11 +2391,13 @@ pub struct HintCache {
     cff_entries: Vec<HintEntry>,
     varc_entries: Vec<HintEntry>,
     serial: u64,
+    config: HintCacheConfig,
 }
 
 impl Debug for HintCache {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("HintCache")
+            .field("config", &self.config)
             .field("glyf_entries", &self.glyf_entries.len())
             .field("cff_entries", &self.cff_entries.len())
             .field("varc_entries", &self.varc_entries.len())
@@ -2090,6 +2407,21 @@ impl Debug for HintCache {
 }
 
 impl HintCache {
+    /// Creates an empty hint cache with the given configuration.
+    pub fn with_config(config: HintCacheConfig) -> Self {
+        Self {
+            config: HintCacheConfig {
+                max_instances: config.max_instances.max(1),
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Returns the configuration of this cache.
+    pub fn config(&self) -> &HintCacheConfig {
+        &self.config
+    }
+
     /// Gets a hinting instance for the given key.
     pub fn get(&mut self, key: &HintKey<'_>) -> Option<&HintingInstance> {
         let entries = match key.outlines.format()? {
@@ -2097,7 +2429,7 @@ impl HintCache {
             OutlineGlyphFormat::Cff | OutlineGlyphFormat::Cff2 => &mut self.cff_entries,
             OutlineGlyphFormat::Varc => &mut self.varc_entries,
         };
-        let (entry_ix, is_current) = find_hint_entry(entries, key)?;
+        let (entry_ix, is_current) = find_hint_entry(entries, key, self.config.max_instances)?;
         let entry = entries.get_mut(entry_ix)?;
         self.serial += 1;
         entry.serial = self.serial;
@@ -2133,7 +2465,11 @@ struct HintEntry {
     serial: u64,
 }
 
-fn find_hint_entry(entries: &mut Vec<HintEntry>, key: &HintKey<'_>) -> Option<(usize, bool)> {
+fn find_hint_entry(
+    entries: &mut Vec<HintEntry>,
+    key: &HintKey<'_>,
+    max_instances: usize,
+) -> Option<(usize, bool)> {
     let mut found_serial = u64::MAX;
     let mut found_index = 0;
     for (ix, entry) in entries.iter().enumerate() {
@@ -2149,7 +2485,7 @@ fn find_hint_entry(entries: &mut Vec<HintEntry>, key: &HintKey<'_>) -> Option<(u
             found_index = ix;
         }
     }
-    if entries.len() < MAX_CACHED_HINT_INSTANCES {
+    if entries.len() < max_instances {
         let instance = key.instance()?;
         let ix = entries.len();
         entries.push(HintEntry {
@@ -2183,13 +2519,14 @@ fn x_y_advances(transform: &Affine) -> (Vec2, Vec2) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atlas::{AtlasConfig, AtlasPaint};
+    use crate::atlas::AtlasConfig;
     use crate::interface::{DrawSink, GlyphRenderer};
     use crate::peniko::BlendMode;
     use crate::peniko::Blob;
-    use crate::peniko::color::{AlphaColor, Srgb};
     use alloc::sync::Arc;
-    use vello_common::paint::{Image, ImageId, ImageSource, PaintType, Tint};
+    use core::cell::{Cell, RefCell};
+    use vello_common::draw::{Clip, DrawShape, StrokeDraw};
+    use vello_common::paint::{BrushRef, ImageId, ImageSource};
 
     const _NORMALISED_COORD_SIZE_MATCHES: () =
         assert!(size_of::<skrifa::instance::NormalizedCoord>() == size_of::<NormalizedCoord>());
@@ -2197,9 +2534,9 @@ mod tests {
     const ROBOTO_FONT: &[u8] = include_bytes!("../../assets/roboto/Roboto-Regular.ttf");
     const NOTO_COLR_FONT: &[u8] =
         include_bytes!("../../assets/noto_color_emoji/NotoColorEmoji-Subset.ttf");
-    #[cfg(feature = "png")]
     const NOTO_CBTF_FONT: &[u8] =
         include_bytes!("../../assets/noto_color_emoji/NotoColorEmoji-CBTF-Subset.ttf");
+    const SBIX_FONT: &[u8] = include_bytes!("../../assets/sbix/sbix.ttf");
 
     #[derive(Clone, Copy)]
     enum TestGlyphKind {
@@ -2209,13 +2546,16 @@ mod tests {
         Bitmap,
     }
 
+    /// Draws nothing, but records where rectangles (and so bitmap glyphs) are filled, and with
+    /// which pixmaps.
     #[derive(Default)]
-    struct NoopRenderer;
-
-    static BLACK_PAINT: PaintType = PaintType::Solid(BLACK);
+    struct TestRenderer {
+        filled_rects: Vec<(Affine, Rect)>,
+        painted_pixmaps: Vec<Arc<Pixmap>>,
+    }
 
     struct TestResources {
-        renderer: NoopRenderer,
+        renderer: TestRenderer,
         prep_cache: GlyphPrepCache,
         glyph_atlas: GlyphAtlas,
         image_cache: ImageCache,
@@ -2224,7 +2564,7 @@ mod tests {
     impl Default for TestResources {
         fn default() -> Self {
             Self {
-                renderer: NoopRenderer,
+                renderer: TestRenderer::default(),
                 prep_cache: GlyphPrepCache::default(),
                 glyph_atlas: GlyphAtlas::default(),
                 image_cache: ImageCache::new_with_config(AtlasConfig {
@@ -2235,18 +2575,20 @@ mod tests {
         }
     }
 
-    impl DrawSink for NoopRenderer {
-        fn set_transform(&mut self, _t: Affine) {}
+    impl DrawSink for TestRenderer {
+        fn fill(&mut self, draw: FillDraw<'_>) {
+            let DrawShape::Rect(rect) = draw.shape else {
+                return;
+            };
+            self.filled_rects.push((draw.transform, rect));
+            if let BrushRef::Image(image) = draw.paint.brush
+                && let ImageSource::Pixmap(pixmap) = &image.image.image
+            {
+                self.painted_pixmaps.push(pixmap.clone());
+            }
+        }
 
-        fn set_paint(&mut self, _paint: AtlasPaint) {}
-
-        fn set_paint_transform(&mut self, _t: Affine) {}
-
-        fn fill_path(&mut self, _path: &BezPath) {}
-
-        fn fill_rect(&mut self, _rect: &Rect) {}
-
-        fn push_clip_layer(&mut self, _clip: &BezPath) {}
+        fn push_clip_layer(&mut self, _clip: Clip<'_>, _transform: Affine) {}
 
         fn push_blend_layer(&mut self, _blend_mode: BlendMode) {}
 
@@ -2261,29 +2603,11 @@ mod tests {
         }
     }
 
-    impl GlyphRenderer for NoopRenderer {
-        type SavedState = ();
-
-        fn save_state(&mut self) -> Self::SavedState {}
-
-        fn restore_state(&mut self, _state: Self::SavedState) {}
-
-        fn stroke_path(&mut self, _path: &BezPath) {}
-
-        fn set_paint_image(&mut self, _image: Image) {}
-
-        fn set_tint(&mut self, _tint: Option<Tint>) {}
-
-        fn get_context_color(&self) -> AlphaColor<Srgb> {
-            BLACK
-        }
-
-        fn current_paint(&self) -> &PaintType {
-            &BLACK_PAINT
-        }
+    impl GlyphRenderer for TestRenderer {
+        fn stroke(&mut self, _draw: StrokeDraw<'_>) {}
 
         fn atlas_image_source(&self, atlas_slot: &AtlasSlot) -> ImageSource {
-            ImageSource::opaque_id(ImageId::new(atlas_slot.page_index))
+            ImageSource::Atlas(ImageId::new(atlas_slot.page_index))
         }
 
         fn atlas_paint_transform(&self, atlas_slot: &AtlasSlot) -> Affine {
@@ -2323,6 +2647,18 @@ mod tests {
         style: Style,
         resources: &mut TestResources,
     ) {
+        let result = try_draw_test_glyph(font, glyph, atlas_cache_enabled, style, resources, None);
+        assert_eq!(result, Ok(()));
+    }
+
+    fn try_draw_test_glyph(
+        font: &FontData,
+        glyph: Glyph,
+        atlas_cache_enabled: bool,
+        style: Style,
+        resources: &mut TestResources,
+        bitmap_provider: Option<&dyn BitmapGlyphProvider>,
+    ) -> Result<(), GlyphRenderError> {
         let atlas_cacher = if atlas_cache_enabled {
             AtlasCacher::Enabled(&mut resources.glyph_atlas, &mut resources.image_cache)
         } else {
@@ -2335,10 +2671,11 @@ mod tests {
             font_size: 20.0,
             font_embolden: FontEmbolden::default(),
             transform,
-            scene_paint_transform: transform,
+            paint: PaintRef::default(),
             glyph_transform: None,
             normalized_coords: &[],
             hint: false,
+            bitmap_provider: bitmap_provider.map(BitmapProviderRef),
         }
         .build(
             core::iter::once(glyph),
@@ -2348,7 +2685,7 @@ mod tests {
 
         match style {
             Style::Fill => run.fill_glyphs(&mut resources.renderer),
-            Style::Stroke => run.stroke_glyphs(&mut resources.renderer),
+            Style::Stroke => run.stroke_glyphs(&kurbo::Stroke::default(), &mut resources.renderer),
         }
     }
 
@@ -2402,6 +2739,20 @@ mod tests {
         ensure_no_cache(TestGlyphKind::Outline, Style::Fill, false);
     }
 
+    #[test]
+    fn empty_outline_glyph_is_supported() {
+        let font = test_font(TestGlyphKind::Outline);
+        let glyph_id = font.as_skrifa().charmap().map(' ').unwrap();
+        let glyph = Glyph {
+            id: glyph_id.to_u32(),
+            x: 0.0,
+            y: 0.0,
+        };
+        let mut resources = TestResources::default();
+
+        draw_test_glyph(&font, glyph, false, Style::Fill, &mut resources);
+    }
+
     // This might change in the future, but for now they are not cached.
     #[test]
     fn stroked_outline_glyph_is_not_cached_when_atlas_cache_is_enabled() {
@@ -2433,5 +2784,503 @@ mod tests {
     #[test]
     fn bitmap_glyph_is_not_cached_when_atlas_cache_is_disabled() {
         ensure_no_cache(TestGlyphKind::Bitmap, Style::Fill, false);
+    }
+
+    // `sbix` bitmaps are placed from their bottom-left corner, so this needs the image height
+    // even when the glyph comes from the atlas.
+    #[cfg(feature = "png")]
+    #[test]
+    fn cached_bitmap_glyph_is_placed_like_an_uncached_one() {
+        let font = FontData::new(Blob::new(Arc::new(SBIX_FONT)), 0);
+        let glyph = Glyph {
+            id: font.as_skrifa().charmap().map('A').unwrap().to_u32(),
+            x: 0.0,
+            y: 0.0,
+        };
+        let mut resources = TestResources::default();
+
+        draw_test_glyph(&font, glyph, false, Style::Fill, &mut resources);
+        draw_test_glyph(&font, glyph, true, Style::Fill, &mut resources);
+        draw_test_glyph(&font, glyph, true, Style::Fill, &mut resources);
+
+        assert_eq!(resources.glyph_atlas.cache_hits(), 1);
+        let [uncached, inserted, cached] = resources.renderer.filled_rects[..] else {
+            panic!("expected one filled rectangle per draw");
+        };
+        assert_eq!(inserted, uncached);
+        assert_eq!(cached, uncached);
+    }
+
+    fn sbix_font_and_glyph() -> (FontData, Glyph) {
+        let font = FontData::new(Blob::new(Arc::new(SBIX_FONT)), 0);
+        let glyph = Glyph {
+            id: font.as_skrifa().charmap().map('A').unwrap().to_u32(),
+            x: 0.0,
+            y: 0.0,
+        };
+        (font, glyph)
+    }
+
+    /// Returns a transparent image with the size of the PNG image.
+    fn blank_image_for_png(png_data: &[u8]) -> Arc<Pixmap> {
+        let read_u16 = |offset: usize| u16::from_be_bytes([png_data[offset], png_data[offset + 1]]);
+        // The width and height are big-endian `u32`s at offsets 16 and 20 of the `IHDR` chunk.
+        Arc::new(Pixmap::new(read_u16(18), read_u16(22)))
+    }
+
+    #[test]
+    fn png_bitmap_glyph_is_drawn_from_provided_image() {
+        let (font, glyph) = sbix_font_and_glyph();
+        let strike = font
+            .as_skrifa()
+            .bitmap_strikes()
+            .glyph_for_size(Size::new(20.0), GlyphId::new(glyph.id))
+            .unwrap();
+
+        for style in [Style::Fill, Style::Stroke] {
+            let provided = RefCell::new(Vec::new());
+            let provider = |request: &BitmapGlyphRequest<'_>| {
+                let image = blank_image_for_png(request.png_data);
+                provided
+                    .borrow_mut()
+                    .push((request.key, Arc::clone(&image)));
+                BitmapGlyphImage::Ready(image)
+            };
+            let mut resources = TestResources::default();
+
+            let result =
+                try_draw_test_glyph(&font, glyph, false, style, &mut resources, Some(&provider));
+
+            assert_eq!(result, Ok(()));
+            let [(key, ref image)] = provided.borrow()[..] else {
+                panic!("expected one request");
+            };
+            assert_eq!(
+                key,
+                BitmapGlyphKey {
+                    font_id: font.data.id(),
+                    font_index: 0,
+                    glyph_id: glyph.id,
+                    ppem: strike.ppem_y as u16,
+                }
+            );
+            let [ref painted] = resources.renderer.painted_pixmaps[..] else {
+                panic!("expected one painted pixmap");
+            };
+            assert!(Arc::ptr_eq(painted, image));
+        }
+    }
+
+    #[test]
+    fn provided_image_is_not_requested_again_once_in_atlas() {
+        let (font, glyph) = sbix_font_and_glyph();
+        let requests = Cell::new(0);
+        let provider = |request: &BitmapGlyphRequest<'_>| {
+            requests.set(requests.get() + 1);
+            BitmapGlyphImage::Ready(blank_image_for_png(request.png_data))
+        };
+        let mut resources = TestResources::default();
+
+        for _ in 0..2 {
+            let result = try_draw_test_glyph(
+                &font,
+                glyph,
+                true,
+                Style::Fill,
+                &mut resources,
+                Some(&provider),
+            );
+            assert_eq!(result, Ok(()));
+        }
+
+        assert_eq!(requests.get(), 1);
+        assert_eq!(resources.glyph_atlas.cache_hits(), 1);
+        assert_eq!(resources.glyph_atlas.drain_pending_uploads().count(), 1);
+    }
+
+    #[test]
+    fn provided_image_is_requested_again_after_eviction() {
+        let (font, glyph) = sbix_font_and_glyph();
+        let requests = Cell::new(0);
+        let provider = |request: &BitmapGlyphRequest<'_>| {
+            requests.set(requests.get() + 1);
+            BitmapGlyphImage::Ready(blank_image_for_png(request.png_data))
+        };
+        let mut resources = TestResources {
+            glyph_atlas: GlyphAtlas::with_config(crate::GlyphCacheConfig {
+                max_entry_age: 0,
+                eviction_frequency: 1,
+                ..Default::default()
+            }),
+            ..TestResources::default()
+        };
+
+        for _ in 0..2 {
+            let result = try_draw_test_glyph(
+                &font,
+                glyph,
+                true,
+                Style::Fill,
+                &mut resources,
+                Some(&provider),
+            );
+            assert_eq!(result, Ok(()));
+            resources.glyph_atlas.maintain(&mut resources.image_cache);
+        }
+
+        assert_eq!(requests.get(), 2);
+        assert_eq!(resources.glyph_atlas.drain_pending_uploads().count(), 2);
+    }
+
+    #[test]
+    fn pending_image_is_drawn_once_provided() {
+        let (font, glyph) = sbix_font_and_glyph();
+        let ready = Cell::new(false);
+        let provider = |request: &BitmapGlyphRequest<'_>| {
+            if ready.get() {
+                BitmapGlyphImage::Ready(blank_image_for_png(request.png_data))
+            } else {
+                BitmapGlyphImage::Pending
+            }
+        };
+        let mut resources = TestResources::default();
+
+        let result = try_draw_test_glyph(
+            &font,
+            glyph,
+            true,
+            Style::Fill,
+            &mut resources,
+            Some(&provider),
+        );
+        assert_eq!(result, Ok(()));
+        assert!(resources.renderer.painted_pixmaps.is_empty());
+        assert_eq!(resources.glyph_atlas.drain_pending_uploads().count(), 0);
+
+        ready.set(true);
+        let result = try_draw_test_glyph(
+            &font,
+            glyph,
+            true,
+            Style::Fill,
+            &mut resources,
+            Some(&provider),
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(resources.glyph_atlas.drain_pending_uploads().count(), 1);
+    }
+
+    #[cfg(not(feature = "png"))]
+    #[test]
+    fn outline_fallback_is_cached_without_a_provider() {
+        let (font, glyph) = sbix_font_and_glyph();
+        let mut resources = TestResources::default();
+
+        draw_test_glyph(&font, glyph, true, Style::Fill, &mut resources);
+        draw_test_glyph(&font, glyph, true, Style::Fill, &mut resources);
+
+        assert_eq!(resources.glyph_atlas.cache_hits(), 1);
+    }
+
+    #[cfg(not(feature = "png"))]
+    #[test]
+    fn outline_fallback_is_cached_when_image_is_unavailable() {
+        let (font, glyph) = sbix_font_and_glyph();
+        let provider = |_: &BitmapGlyphRequest<'_>| BitmapGlyphImage::Unavailable;
+        let mut resources = TestResources::default();
+
+        for _ in 0..2 {
+            let result = try_draw_test_glyph(
+                &font,
+                glyph,
+                true,
+                Style::Fill,
+                &mut resources,
+                Some(&provider),
+            );
+            assert_eq!(result, Ok(()));
+        }
+
+        assert_eq!(resources.glyph_atlas.cache_hits(), 1);
+    }
+
+    #[cfg(not(feature = "png"))]
+    #[test]
+    fn provider_is_asked_after_outline_fallback_was_cached() {
+        let (font, glyph) = sbix_font_and_glyph();
+        let requests = Cell::new(0);
+        let provider = |request: &BitmapGlyphRequest<'_>| {
+            requests.set(requests.get() + 1);
+            BitmapGlyphImage::Ready(blank_image_for_png(request.png_data))
+        };
+        let mut resources = TestResources::default();
+
+        draw_test_glyph(&font, glyph, true, Style::Fill, &mut resources);
+        assert_eq!(resources.glyph_atlas.len(), 1);
+        let result = try_draw_test_glyph(
+            &font,
+            glyph,
+            true,
+            Style::Fill,
+            &mut resources,
+            Some(&provider),
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(requests.get(), 1);
+        assert_eq!(resources.glyph_atlas.drain_pending_uploads().count(), 1);
+    }
+
+    // The `CBDT` font has no outlines to fall back to.
+    #[cfg(not(feature = "png"))]
+    #[test]
+    fn missing_png_image_is_reported_with_its_reason() {
+        let font = FontData::new(Blob::new(Arc::new(NOTO_CBTF_FONT)), 0);
+        let glyph = Glyph {
+            id: font.as_skrifa().charmap().map('✅').unwrap().to_u32(),
+            x: 0.0,
+            y: 0.0,
+        };
+        let skipped = |reason| -> Result<(), GlyphRenderError> {
+            Err(GlyphRenderError {
+                first_skipped: SkippedGlyph {
+                    index: 0,
+                    glyph,
+                    reason,
+                },
+                skipped_count: 1,
+            })
+        };
+        let mut resources = TestResources::default();
+
+        let result = try_draw_test_glyph(&font, glyph, false, Style::Fill, &mut resources, None);
+        assert_eq!(result, skipped(GlyphSkipReason::PngSupportDisabled));
+
+        let result = try_draw_test_glyph(
+            &font,
+            glyph,
+            false,
+            Style::Fill,
+            &mut resources,
+            Some(&|_: &BitmapGlyphRequest<'_>| BitmapGlyphImage::Unavailable),
+        );
+        assert_eq!(result, skipped(GlyphSkipReason::PngSupportDisabled));
+
+        let result = try_draw_test_glyph(
+            &font,
+            glyph,
+            false,
+            Style::Fill,
+            &mut resources,
+            Some(&|_: &BitmapGlyphRequest<'_>| BitmapGlyphImage::Pending),
+        );
+        assert_eq!(result, skipped(GlyphSkipReason::BitmapPending));
+    }
+
+    #[cfg(feature = "png")]
+    #[test]
+    fn png_decoder_is_used_when_image_is_unavailable() {
+        let (font, glyph) = sbix_font_and_glyph();
+        let mut resources = TestResources::default();
+
+        let result = try_draw_test_glyph(
+            &font,
+            glyph,
+            false,
+            Style::Fill,
+            &mut resources,
+            Some(&|_: &BitmapGlyphRequest<'_>| BitmapGlyphImage::Unavailable),
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(resources.renderer.painted_pixmaps.len(), 1);
+    }
+
+    // `sbix` places images from their bottom-left corner, and `CBDT` from their top-left one.
+    #[cfg(feature = "png")]
+    #[test]
+    fn provided_image_is_placed_like_a_decoded_one() {
+        let cbdt_font = FontData::new(Blob::new(Arc::new(NOTO_CBTF_FONT)), 0);
+        let cbdt_glyph = Glyph {
+            id: cbdt_font.as_skrifa().charmap().map('✅').unwrap().to_u32(),
+            x: 0.0,
+            y: 0.0,
+        };
+        let provider = |request: &BitmapGlyphRequest<'_>| {
+            let pixmap = Pixmap::from_png(std::io::Cursor::new(request.png_data)).unwrap();
+            BitmapGlyphImage::Ready(Arc::new(pixmap))
+        };
+
+        for (font, glyph) in [sbix_font_and_glyph(), (cbdt_font, cbdt_glyph)] {
+            let mut resources = TestResources::default();
+
+            draw_test_glyph(&font, glyph, false, Style::Fill, &mut resources);
+            let result = try_draw_test_glyph(
+                &font,
+                glyph,
+                false,
+                Style::Fill,
+                &mut resources,
+                Some(&provider),
+            );
+
+            assert_eq!(result, Ok(()));
+            let [decoded, provided] = resources.renderer.filled_rects[..] else {
+                panic!("expected one filled rectangle per draw");
+            };
+            assert_eq!(provided, decoded);
+        }
+    }
+
+    #[test]
+    fn glyph_without_supported_representation_is_reported() {
+        let font = FontData::new(Blob::new(Arc::new(ROBOTO_FONT)), 0);
+        let glyph = Glyph {
+            id: u32::MAX,
+            x: 0.0,
+            y: 0.0,
+        };
+        let mut resources = TestResources::default();
+        let mut run = GlyphRun {
+            font,
+            font_size: 20.0,
+            font_embolden: FontEmbolden::default(),
+            transform: Affine::IDENTITY,
+            paint: PaintRef::default(),
+            glyph_transform: None,
+            normalized_coords: &[],
+            hint: false,
+            bitmap_provider: None,
+        }
+        .build(
+            core::iter::once(glyph),
+            resources.prep_cache.as_mut(),
+            AtlasCacher::Disabled,
+        );
+
+        assert_eq!(
+            run.fill_glyphs(&mut resources.renderer),
+            Err(GlyphRenderError {
+                first_skipped: SkippedGlyph {
+                    index: 0,
+                    glyph,
+                    reason: GlyphSkipReason::NoRenderableRepresentation,
+                },
+                skipped_count: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn embolden_does_not_depend_on_scale_folding() {
+        let embolden = FontEmbolden::new(Diagonal2::new(1.0, 0.5));
+        let run_size = 22.0;
+        let upem = 2048.0;
+        // Embolden amount and tolerance in device pixels, for a run drawn at 2x.
+        let device = |draw_size: f32, hinted: bool, transform_scale: f64| {
+            let props = GlyphScaleProperties::new(draw_size, upem, hinted, Style::Fill);
+            let embolden = props.embolden_in_cache_units(embolden, run_size);
+            let scale = props.draw_scale * transform_scale;
+            [
+                embolden.amount.xx * scale,
+                embolden.amount.yy * scale,
+                embolden.tolerance * scale,
+            ]
+        };
+
+        let expected = [2.0, 1.0, 0.2];
+        for actual in [
+            // Uniform scale folded into the font size.
+            device(44.0, false, 1.0),
+            // Hinted, with the scale folded into the font size.
+            device(44.0, true, 1.0),
+            // Not folded (e.g. rotation or non-uniform scale): the transform scales the outline.
+            device(22.0, false, 2.0),
+        ] {
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn unhinted_embolden_cache_units_ignore_folded_scale() {
+        // While zooming, the folded draw size changes every frame. The units the outline is
+        // cached in must not, so that emboldened outlines stay cached.
+        let embolden = FontEmbolden::new(Diagonal2::new(0.2, 0.25));
+        let cached = |draw_size: f32| {
+            let props = GlyphScaleProperties::new(draw_size, 2048.0, false, Style::Fill);
+            let embolden = props.embolden_in_cache_units(embolden, 16.0);
+            (
+                props.cache_size.to_bits(),
+                f32_bits(embolden.amount.xx),
+                f32_bits(embolden.amount.yy),
+                f32_bits(embolden.tolerance),
+            )
+        };
+        assert_eq!(cached(16.0), cached(16.48));
+    }
+
+    #[test]
+    fn hint_cache_keeps_every_size_of_a_frame() {
+        let font = test_font(TestGlyphKind::Outline);
+        let font_ref = font.as_skrifa();
+        let outlines = font_ref.outline_glyphs();
+        let key = |size: f32| HintKey {
+            font_id: font.data.id(),
+            font_index: font.index,
+            outlines: &outlines,
+            size,
+            coords: &[],
+        };
+        let sizes = (0..32_u8).map(|i| 6.0 + 3.0 * f32::from(i));
+
+        let mut cache = HintCache::with_config(HintCacheConfig { max_instances: 32 });
+        for _ in 0..2 {
+            for size in sizes.clone() {
+                assert_eq!(cache.get(&key(size)).unwrap().size(), Size::new(size));
+            }
+        }
+
+        assert_eq!(cache.glyf_entries.len(), 32);
+        for size in sizes {
+            assert!(
+                matches!(
+                    find_hint_entry(
+                        &mut cache.glyf_entries,
+                        &key(size),
+                        cache.config.max_instances
+                    ),
+                    Some((_, true))
+                ),
+                "hinting instance for {size}px was evicted"
+            );
+        }
+    }
+
+    #[test]
+    fn hint_cache_respects_max_instances() {
+        let font = test_font(TestGlyphKind::Outline);
+        let font_ref = font.as_skrifa();
+        let outlines = font_ref.outline_glyphs();
+        let key = |size: f32| HintKey {
+            font_id: font.data.id(),
+            font_index: font.index,
+            outlines: &outlines,
+            size,
+            coords: &[],
+        };
+
+        let mut cache = HintCache::with_config(HintCacheConfig { max_instances: 4 });
+        for size in 10..18_u8 {
+            let size = f32::from(size);
+            assert_eq!(cache.get(&key(size)).unwrap().size(), Size::new(size));
+        }
+        assert_eq!(cache.glyf_entries.len(), 4);
+
+        let mut cache = HintCache::with_config(HintCacheConfig { max_instances: 0 });
+        assert_eq!(cache.config().max_instances, 1);
+        assert_eq!(cache.get(&key(12.0)).unwrap().size(), Size::new(12.0));
     }
 }

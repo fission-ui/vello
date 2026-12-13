@@ -48,18 +48,22 @@ pub fn f32_to_u8<S: Simd>(val: f32x16<S>) -> u8x16<S> {
     result
 }
 
-/// A trait for implementing a fast approximal division by 255 for integers.
+/// A trait for implementing fast divisions by 255 for integers.
 pub trait Div255Ext: private::Sealed {
-    /// Divide by 255.
+    /// Divide by 255, rounding up by at most 1 compared to an integer division.
     fn div_255(self) -> Self;
+
+    /// Divide by 255 with the same result as an integer division, for values below `65280`.
+    fn div_255_exact(self) -> Self;
 }
 
 mod private {
-    use fearless_simd::{Simd, u16x16, u16x32};
+    use fearless_simd::{Simd, u16x8, u16x16, u16x32};
 
     #[expect(unnameable_types, reason = "Sealed trait pattern.")]
     pub trait Sealed {}
 
+    impl<S: Simd> Sealed for u16x8<S> {}
     impl<S: Simd> Sealed for u16x16<S> {}
     impl<S: Simd> Sealed for u16x32<S> {}
 }
@@ -102,11 +106,20 @@ where
 
 impl<T> Div255Ext for T
 where
-    T: private::Sealed + core::ops::Add<u16, Output = T> + core::ops::Shr<u32, Output = T>,
+    T: private::Sealed
+        + Copy
+        + core::ops::Add<Output = T>
+        + core::ops::Add<u16, Output = T>
+        + core::ops::Shr<u32, Output = T>,
 {
     #[inline(always)]
     fn div_255(self) -> Self {
         (self + 255_u16) >> 8_u32
+    }
+
+    #[inline(always)]
+    fn div_255_exact(self) -> Self {
+        (self + (self >> 8_u32) + 1_u16) >> 8_u32
     }
 }
 
@@ -143,6 +156,17 @@ pub fn is_integer_translation(transform: &Affine) -> bool {
 pub fn is_axis_aligned(transform: &Affine) -> bool {
     let [_, b, c, ..] = transform.as_coeffs();
     b.is_nearly_zero() && c.is_nearly_zero()
+}
+
+/// Transform a rectangle if the rectangle fast path supports the given settings.
+#[inline]
+pub fn into_fast_path_rect(
+    rect: Rect,
+    transform: &Affine,
+    aliasing_threshold: Option<u8>,
+) -> Option<Rect> {
+    (is_axis_aligned(transform) && aliasing_threshold.is_none())
+        .then(|| transform.transform_rect_bbox(rect))
 }
 
 /// Extract scale factors from an affine transform using singular value decomposition.
@@ -554,10 +578,10 @@ pub(crate) mod unpremultiply {
 #[cfg(test)]
 mod tests {
     use super::RectU16;
-    use super::{RectExt, strip_bbox};
+    use super::{RectExt, into_fast_path_rect, strip_bbox};
     use crate::strip::Strip;
     use crate::tile::Tile;
-    use peniko::kurbo::Rect;
+    use peniko::kurbo::{Affine, Rect};
 
     fn sentinel(y: u16, alpha_idx: u32) -> Strip {
         Strip::new(u16::MAX, y, alpha_idx, false)
@@ -584,6 +608,28 @@ mod tests {
         assert_eq!(
             RectU16::new(5, 3, 9, 3).snap_to_tile_coordinates(),
             RectU16::new(4, 0, 4, 0)
+        );
+    }
+
+    #[test]
+    fn fast_path_rect_is_transformed_when_supported() {
+        let rect = Rect::new(1.0, 2.0, 3.0, 4.0);
+        let transform = Affine::translate((5.0, 7.0)) * Affine::scale_non_uniform(2.0, -3.0);
+
+        assert_eq!(
+            into_fast_path_rect(rect, &transform, None),
+            Some(Rect::new(7.0, -5.0, 11.0, 1.0))
+        );
+    }
+
+    #[test]
+    fn fast_path_rect_rejects_unsupported_settings() {
+        let rect = Rect::new(1.0, 2.0, 3.0, 4.0);
+
+        assert_eq!(into_fast_path_rect(rect, &Affine::rotate(0.5), None), None);
+        assert_eq!(
+            into_fast_path_rect(rect, &Affine::IDENTITY, Some(128)),
+            None
         );
     }
 

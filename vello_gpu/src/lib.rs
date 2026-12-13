@@ -1,70 +1,100 @@
 // Copyright 2025 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-// After you edit the crate's doc comment, run this command, then check README.md for any missing links
+// After you edit the crate's doc comment, run this command, then check
+// README.md for any missing links
 // cargo rdme --workspace-project=vello_gpu
 
-//! A hybrid CPU/GPU renderer for 2D vector graphics.
+//! A GPU renderer for 2D vector graphics with CPU-side preprocessing.
 //!
-//! This crate provides a rendering API that combines CPU and GPU operations for efficient
-//! vector graphics processing.
-//! The hybrid approach balances flexibility and performance by:
+//! Vello GPU uses the Sparse Strips architecture to divide work between CPU
+//! preprocessing and GPU rendering:
 //!
-//! - Using the CPU for path processing and initial geometry setup
-//! - Leveraging the GPU for fast rendering and compositing
-//! - Minimizing data transfer between CPU and GPU
+//! - The CPU processes paths, tiles, and schedules sparse strips.
+//! - The GPU rasterizes those strips and performs compositing.
+//! - The compact strip representation limits data transfer between them.
 //!
-//! # Key Features
+//! ## Key Features
 //!
 //! - Efficient path rendering with CPU-side processing
 //! - GPU-accelerated compositing and blending
 //! - Support for both windowed and headless rendering
 //!
-//! # Feature Flags
+//! ## Feature Flags
 //!
-//! - `wgpu` (enabled by default): Enables the GPU rendering backend via wgpu and includes the required sparse shaders.
-//! - `wgpu_default` (enabled by default): Enables wgpu with its default hardware backends (such as Vulkan, Metal, and DX12).
+//! - `wgpu` (enabled by default): Enables the GPU rendering backend via wgpu and
+//!   includes the required Vello GPU shaders.
+//! - `wgpu_default` (enabled by default): Enables wgpu with its default hardware
+//!   backends (such as Vulkan, Metal, and DX12).
 //! - `text` (enabled by default): Enables glyph rendering ([`Scene::glyph_run`]).
-//! - `webgl`: Enables the WebGL rendering backend for browser support, using GLSL shaders for compatibility.
+//! - `all_shader_features` (enabled by default): Enables all optional shader
+//!   features.
+//! - `blurred_rounded_rect` (enabled by default): Enables rendering of blurred
+//!   rounded rectangles.
+//! - `full_image_support` (enabled by default): If this feature is disabled, only
+//!   external textures using `TextureRegion::Full` and pixmap images using
+//!   `Extend::Pad` are supported, with nearest or bilinear sampling and opacity.
+//!   This includes bitmap glyphs drawn without glyph atlas caching. Enabling
+//!   this feature also adds support for repeated and reflected pixmap images,
+//!   glyph atlas caching, bicubic sampling, cropped external textures, and
+//!   colored or alpha-mask tints.
+//! - `gradient_sweep` (enabled by default): Enables rendering of sweep gradients
+//! - `wgpu_external_texture` (enabled by default): Adds a WGSL `texture_external`
+//!   binding when the wgpu device has `wgpu::Features::EXTERNAL_TEXTURE` enabled,
+//!   so `wgpu::ExternalTexture`s (e.g. multi-planar YCbCr video frames) can be
+//!   bound with `TextureBindings::insert_wgpu_external_texture`. Other images are
+//!   not affected.
+//! - `webgl`: Enables the WebGL rendering backend for browser support, using GLSL
+//!   shaders for compatibility.
 //!
-//! If you need to customize the set of enabled wgpu features, disable this crate's default features then enable its `wgpu` feature.
-//! You can then depend on wgpu directly, setting the specific features you require.
-//! Don't forget to also disable wgpu's default features.
+//! If you need to customize the set of enabled wgpu features, disable this crate's
+//! default features then enable its `wgpu` feature. You can then depend on wgpu
+//! directly, setting the specific features you require. Don't forget to also
+//! disable wgpu's default features.
 //!
-//! # Architecture
+//! ## Architecture
 //!
 //! The renderer is split into several key components:
 //!
 //! - `Scene`: Manages the render context and path processing on the CPU
-//! - `Renderer` or `WebGlRenderer`: Handles GPU resource management and executes draw operations
+//! - `Renderer` or `WebGlRenderer`: Handles GPU resource management and executes
+//!   draw operations
 //!
-//! See the individual module documentation for more details on usage and implementation.
+//! See the individual module documentation for more details on usage and
+//! implementation.
 //!
-//! # Current state
+//! ## Current state
 //!
-//! Vello GPU is a solid GPU-accelerated 2D renderer with broad, reliable
-//! feature support. Although it does not match Vello Classic's raw performance
-//! on dynamic and vector-heavy workloads, it provides excellent performance
-//! on workloads that benefit from GPU acceleration, such as images,
-//! gradients, and filters. Overall, we still consider it to be slightly less
-//! mature than its CPU-only counterpart Vello CPU.
+//! Vello GPU is a solid GPU-accelerated 2D renderer with broad, reliable feature
+//! support. Although it does not match the compute-centric `vello` renderer's raw
+//! performance on dynamic and vector-heavy workloads, it provides excellent
+//! performance on workloads that benefit from GPU acceleration, such as images,
+//! gradients, and filters. Overall, we still consider it to be slightly less mature
+//! than its CPU-only counterpart Vello CPU.
 //!
 //! Vello GPU remains under active development. Known limitations include:
 //!
-//! - The following features are not yet supported and will panic: Mask layers,
-//!   complex filter graphs as well as certain blend modes for non-isolated
-//!   blending.
-//! - Parts of the API and its documentation are still suboptimal, for example
-//!   the lifecycle and ownership of external resources through [`Resources`][].
+//! - Masks are not yet supported. Complex filter graphs as well as certain
+//!   blend modes for non-isolated blending are not yet supported and will panic.
+//! - Parts of the API and its documentation are still suboptimal, for example the
+//!   lifecycle and ownership of external resources through [`Resources`][].
 //! - Some exposed features remain experimental and are not recommended for use,
 //!   including glyph caching. Experimental APIs are identified in their method
 //!   documentation.
-//! - Parts of the rendering pipeline are not yet fully optimized, particularly
-//!   the wgpu backend, but also other aspects.
+//! - Parts of the rendering pipeline are not yet fully optimized, particularly the
+//!   wgpu backend, but also other aspects.
 //! - Some failures panic instead of being reported through a user-facing error.
 //!
-//! With that said, we are continuously improving Vello GPU and will address
-//! these and other limitations in future releases.
+//! With that said, we are continuously improving Vello GPU and will address these
+//! and other limitations in future releases.
+//!
+//! ## Package rename
+//!
+//! This package was previously named `vello_hybrid`. New dependencies and Rust
+//! imports should use `vello_gpu`; no compatibility re-export package is provided
+//! in this repository. Existing crates.io releases under `vello_hybrid` remain
+//! available, and publication under the new name may lag behind the repository
+//! rename.
 
 #![no_std]
 #![cfg_attr(
@@ -95,42 +125,110 @@ mod text;
 pub(crate) mod draw;
 pub mod util;
 
+#[cfg(feature = "text")]
+pub use glifo::HintCacheConfig;
+pub use render::{ClearSettings, Config, GpuStrip, RenderSize, TargetInit};
 #[cfg(feature = "webgl")]
 pub use render::{
-    AtlasTextureInfo, WebGlAtlasWriter, WebGlRenderer, WebGlRendererInit, WebGlRendererInitStatus,
-    WebGlTextureBindings, WebGlTextureWithDimensions,
+    IncompatibleContextReason, IncompatiblePrecompiledShadersReason, InvalidTextureTargetReason,
+    ShaderCompilationStats, WebGlContextOperation, WebGlDataTransferOperation, WebGlError,
+    WebGlOperation, WebGlRenderOptions, WebGlRenderTarget, WebGlRenderer, WebGlRendererInit,
+    WebGlRendererInitStatus, WebGlResourceKind, WebGlShaderInterfaceOperation,
+    WebGlShaderProgramOperation, WebGlShaderStage, WebGlTextureBindings, WebGlTextureTarget,
 };
 #[cfg(feature = "wgpu")]
-pub use render::{AtlasWriter, RenderTargetConfig, Renderer, TextureBindings};
-pub use render::{ClearSettings, Config, GpuStrip, RenderSize, TargetInit};
+pub use render::{
+    RenderOptions, RenderTarget, RenderTargetConfig, Renderer, TextureBinding, TextureBindings,
+};
 #[cfg(all(feature = "webgl", feature = "probe"))]
-pub use render::{WebGlPendingProbe, WebGlProbeError, WebGlProbeStatus};
+pub use render::{WebGlPendingProbe, WebGlProbeError, WebGlProbeOperation, WebGlProbeStatus};
+#[cfg(all(feature = "wgpu", feature = "probe"))]
+pub use render::{WgpuPendingProbe, WgpuProbeError, WgpuProbeStatus};
 pub use resources::Resources;
 pub use scene::{LayersConfig, MemorySettings, RenderSettings, Scene};
 #[cfg(feature = "text")]
-pub use text::{GlyphRunBuilder, HybridGlyphRunBackend};
+pub use text::{GlyphRunBuilder, GpuGlyphRunBackend};
 pub use util::DimensionConstraints;
-pub use vello_common::multi_atlas::AtlasError;
-pub use vello_common::reexports::hybrid::*;
+pub use vello_common::reexports::gpu::*;
+/// The JavaScript that starts compiling the WebGL shaders before the WebAssembly module loads, for
+/// [`WebGlRenderer::begin_with_precompiled`].
+///
+/// Generating it from a `vello_gpu` dependency with the same features as the renderer's yields the
+/// same shaders, so its programs can be adopted.
+#[cfg(feature = "webgl")]
+pub use vello_gpu_shaders::webgl_bootstrap;
 
 use thiserror::Error;
+pub use vello_common::multi_atlas::AtlasError;
+use vello_common::paint::ImageId;
 
 /// Errors that can occur during rendering.
 #[derive(Error, Debug, Clone)]
+#[non_exhaustive]
 pub enum RenderError {
-    /// An image atlas allocation failed.
-    #[error("Atlas allocation failed: {0}")]
-    AtlasError(#[from] AtlasError),
     /// A draw referenced a [`TextureId`] that was not provided at render time.
     #[error("Missing texture binding for {0:?}")]
     MissingTextureBinding(TextureId),
     /// A texture binding aliases the active render target.
     #[error("Texture binding {0:?} aliases the active render target")]
     TextureFeedbackLoop(TextureId),
+    /// An image paint sampled a `wgpu::ExternalTexture` binding in an unsupported way.
+    ///
+    /// External textures must be sampled in full with pad extend, low or medium quality, and no
+    /// tint other than opacity.
+    #[error("Unsupported sampling of external texture binding {0:?}")]
+    UnsupportedExternalTextureSampling(TextureId),
+    /// A glyph paint referenced an atlas entry that does not exist.
+    #[error("Missing atlas entry for {0:?}")]
+    MissingAtlasEntry(ImageId),
+    /// A pixmap drawn by the scene doesn't fit into the image atlas.
+    #[error("Pixmap doesn't fit into the image atlas: {0}")]
+    PixmapAtlasAllocation(AtlasError),
     /// An intermediate texture allocation failed.
     #[error(transparent)]
     IntermediateTexture(#[from] IntermediateTextureError),
-    // TODO: Consider expanding `RenderError` to replace some `.unwrap` and `.expect`.
+    /// One strip pass alone exceeds the device's maximum buffer size.
+    #[error("Strip pass needs {bytes} bytes, but a buffer can hold at most {max_bytes}")]
+    StripBufferTooLarge {
+        /// The number of bytes needed by the pass.
+        bytes: u64,
+        /// The device's maximum buffer size.
+        max_bytes: u64,
+    },
+    /// A scene's packed data doesn't fit into its resource texture.
+    #[error("{texture:?} texture needs {rows} rows, but at most {max_rows} are supported")]
+    ResourceTextureTooLarge {
+        /// The resource texture that overflowed.
+        texture: ResourceTexture,
+        /// The number of rows the data needs.
+        rows: u32,
+        /// The maximum number of rows.
+        max_rows: u32,
+    },
+}
+
+impl From<render::common::DataTextureTooLarge> for RenderError {
+    fn from(error: render::common::DataTextureTooLarge) -> Self {
+        Self::ResourceTextureTooLarge {
+            texture: error.texture,
+            rows: error.rows,
+            max_rows: error.max_rows,
+        }
+    }
+}
+
+/// A texture that the renderer packs scene data into for its shaders to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResourceTexture {
+    /// The alpha masks of the scene's strips.
+    Alphas,
+    /// The scene's encoded paints.
+    EncodedPaints,
+    /// The lookup tables of the scene's gradients.
+    Gradients,
+    /// The parameters of the scene's filters.
+    FilterData,
 }
 
 /// Errors that can occur while allocating intermediate textures.

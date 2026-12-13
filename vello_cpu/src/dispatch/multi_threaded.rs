@@ -9,7 +9,7 @@ use crate::dispatch::multi_threaded::cost::{COST_THRESHOLD, estimate_render_task
 use crate::dispatch::multi_threaded::worker::Worker;
 use crate::filter::context::FilterContext;
 use crate::fine::{Fine, FineKernel, FineRenderParams, FineResources, rasterize_region};
-use crate::kurbo::{Affine, BezPath, PathEl, Point, Rect, Stroke};
+use crate::kurbo::{Affine, BezPath, PathEl, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
 use crate::record::RecordedFill;
 use crate::region::Regions;
@@ -18,20 +18,19 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{Debug, Formatter};
-use crossbeam_channel::TryRecvError;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Barrier, Mutex};
 use thread_local::ThreadLocal;
-use vello_common::clip::ClipContext;
+use vello_common::clip::{ClipContext, ClipNesting, ClipShape};
 use vello_common::encode::EncodedPaint;
 use vello_common::fearless_simd::{Level, Simd, dispatch};
 use vello_common::filter::FilterData;
 use vello_common::geometry::RectU16;
-use vello_common::mask::Mask;
-use vello_common::paint::{ImageResolver, Paint, PremulColor};
+use vello_common::mask::OwnedMask;
+use vello_common::paint::{ImageResolver, PaintHandle, PremulColor};
 use vello_common::pixmap::PixmapMut;
 use vello_common::record::{CommandRecorder, LayerClip, LayerProps, PoppedLayer};
 use vello_common::strip::Strip;
@@ -109,7 +108,7 @@ pub(crate) struct MultiThreadedDispatcher {
     flushed: bool,
     // So that we can reuse memory allocations across different runs.
     allocations: Allocations,
-    layer_depth: usize,
+    clip_nesting: ClipNesting,
 }
 
 impl MultiThreadedDispatcher {
@@ -156,7 +155,7 @@ impl MultiThreadedDispatcher {
             level,
             alpha_storage,
             num_threads,
-            layer_depth: 0,
+            clip_nesting: ClipNesting::default(),
         }
     }
 
@@ -266,9 +265,10 @@ impl MultiThreadedDispatcher {
             std::mem::replace(&mut self.allocation_group, self.allocations.get());
         let task_sender = self.task_sender.as_mut().unwrap();
         let clip_path = self.clip_context.get().map(|c| OwnedClip {
-            strips: c.strips.into(),
-            alphas: c.alphas.into(),
-            bbox: c.bbox,
+            strips: c.path.strips.into(),
+            alphas: c.path.alphas.into(),
+            bbox: c.path.bbox,
+            shape: c.shape,
         });
         let task = RenderTask {
             idx: task_idx,
@@ -301,8 +301,15 @@ impl MultiThreadedDispatcher {
 
     fn record_finished_commands(&mut self, abort_empty: bool) {
         loop {
-            match self.recorded_command_receiver.as_mut().unwrap().try_recv() {
-                Ok(mut task) => {
+            let receiver = self.recorded_command_receiver.as_mut().unwrap();
+            let next = if abort_empty {
+                receiver.try_recv().ok()
+            } else {
+                receiver.recv().ok()
+            };
+
+            match next {
+                Some(mut task) => {
                     let num_tasks = task.allocation_group.recorded_commands.len();
                     for cmd in task.allocation_group.recorded_commands.drain(0..num_tasks) {
                         match cmd {
@@ -371,14 +378,7 @@ impl MultiThreadedDispatcher {
                     // Put the allocation group back so it can be reused in future iterations!
                     self.allocations.put(task.allocation_group);
                 }
-                Err(e) => match e {
-                    TryRecvError::Empty => {
-                        if abort_empty {
-                            return;
-                        }
-                    }
-                    TryRecvError::Disconnected => return,
-                },
+                None => return,
             }
         }
     }
@@ -464,7 +464,7 @@ impl Dispatcher for MultiThreadedDispatcher {
     }
 
     fn has_layers(&self) -> bool {
-        self.layer_depth != 0
+        self.clip_nesting.has_layers()
     }
 
     fn fill_path(
@@ -472,10 +472,10 @@ impl Dispatcher for MultiThreadedDispatcher {
         path: &BezPath,
         fill_rule: Fill,
         transform: Affine,
-        paint: Paint,
+        paint: PaintHandle,
         blend_mode: BlendMode,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
     ) {
         let start = self.allocation_group.path.len() as u32;
         self.allocation_group.path.extend(path);
@@ -496,10 +496,10 @@ impl Dispatcher for MultiThreadedDispatcher {
         path: &BezPath,
         stroke: &Stroke,
         transform: Affine,
-        paint: Paint,
+        paint: PaintHandle,
         blend_mode: BlendMode,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
     ) {
         let start = self.allocation_group.path.len() as u32;
         self.allocation_group.path.extend(path);
@@ -518,28 +518,14 @@ impl Dispatcher for MultiThreadedDispatcher {
     fn fill_rect_fast(
         &mut self,
         rect: &Rect,
-        paint: Paint,
+        paint: PaintHandle,
         blend_mode: BlendMode,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
     ) {
-        // For multi-threaded, fall back to path-based rendering.
-        // TODO: Implement optimized rect strip generation in worker threads.
-        let start = self.allocation_group.path.len() as u32;
-        self.allocation_group.path.extend([
-            PathEl::MoveTo(Point::new(rect.x0, rect.y0)),
-            PathEl::LineTo(Point::new(rect.x1, rect.y0)),
-            PathEl::LineTo(Point::new(rect.x1, rect.y1)),
-            PathEl::LineTo(Point::new(rect.x0, rect.y1)),
-            PathEl::ClosePath,
-        ]);
-        let end = self.allocation_group.path.len() as u32;
-        self.register_task(RenderTaskType::FillPath {
-            path_range: start..end,
-            transform: Affine::IDENTITY,
+        self.register_task(RenderTaskType::FillRect {
+            rect: *rect,
             paint,
-            fill_rule: Fill::NonZero,
             blend_mode,
-            aliasing_threshold: None,
             mask,
         });
     }
@@ -552,7 +538,7 @@ impl Dispatcher for MultiThreadedDispatcher {
         blend_mode: BlendMode,
         opacity: f32,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
         filter_data: Option<FilterData>,
     ) {
         // TODO: Implement filter support in multi-threaded dispatcher.
@@ -582,15 +568,12 @@ impl Dispatcher for MultiThreadedDispatcher {
             fill_rule,
             aliasing_threshold,
         });
-        self.layer_depth += 1;
+        self.clip_nesting.push_layer();
     }
 
     fn pop_layer(&mut self) {
+        self.clip_nesting.pop_layer();
         self.register_task(RenderTaskType::PopLayer);
-        self.layer_depth = self
-            .layer_depth
-            .checked_sub(1)
-            .expect("layer stack underflow");
     }
 
     fn reset(&mut self, width: u16, height: u16) {
@@ -603,7 +586,7 @@ impl Dispatcher for MultiThreadedDispatcher {
         self.allocation_group.clear();
         self.batch_cost = 0.0;
         self.task_idx = 0;
-        self.layer_depth = 0;
+        self.clip_nesting.reset();
         self.task_sender = None;
         self.recorded_command_receiver = None;
         self.strip_generator.reset(width, height);
@@ -713,7 +696,8 @@ impl Dispatcher for MultiThreadedDispatcher {
         aliasing_threshold: Option<u8>,
     ) {
         self.flush_tasks();
-        self.clip_context.push_clip(
+        self.clip_nesting.push_clip();
+        self.clip_context.push_clip_path(
             path.iter(),
             &mut self.strip_generator,
             fill_rule,
@@ -722,13 +706,25 @@ impl Dispatcher for MultiThreadedDispatcher {
         );
     }
 
-    fn pop_clip_path(&mut self) {
+    fn push_clip_rect(&mut self, rect: &Rect) {
         self.flush_tasks();
+        self.clip_nesting.push_clip();
+        self.clip_context
+            .push_clip_rect(rect, &mut self.strip_generator);
+    }
+
+    fn pop_clip(&mut self) {
+        self.flush_tasks();
+        self.clip_nesting.pop_clip();
         self.clip_context.pop_clip();
     }
 
     fn is_multi_threaded(&self) -> bool {
         true
+    }
+
+    fn root_transform(&self) -> Affine {
+        Affine::IDENTITY
     }
 }
 
@@ -748,11 +744,12 @@ impl Drop for MultiThreadedDispatcher {
 pub(crate) struct OwnedClip {
     strips: Box<[Strip]>,
     alphas: Box<[u8]>,
-
     /// A coarse bounding box of the clip path in pixel coordinates.
     ///
     /// These bounds have already been intersected with the viewport.
     bbox: RectU16,
+    /// The known geometric shape of this clip.
+    shape: ClipShape,
 }
 
 /// A structure that allows storing and fetching existing allocations.
@@ -850,29 +847,35 @@ pub(crate) struct RenderTask {
 
 #[derive(Debug, Clone)]
 pub(crate) enum RenderTaskType {
+    FillRect {
+        rect: Rect,
+        paint: PaintHandle,
+        blend_mode: BlendMode,
+        mask: Option<OwnedMask>,
+    },
     FillPath {
         path_range: Range<u32>,
         transform: Affine,
-        paint: Paint,
+        paint: PaintHandle,
         fill_rule: Fill,
         blend_mode: BlendMode,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
     },
     StrokePath {
         path_range: Range<u32>,
         transform: Affine,
-        paint: Paint,
+        paint: PaintHandle,
         stroke: Stroke,
         blend_mode: BlendMode,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
     },
     PushLayer {
         clip_path: Option<(Range<u32>, Affine)>,
         blend_mode: BlendMode,
         opacity: f32,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
         fill_rule: Fill,
         aliasing_threshold: Option<u8>,
     },
@@ -889,15 +892,15 @@ pub(crate) enum RecordedCommand {
         thread_id: u8,
         strips: Range<u32>,
         blend_mode: BlendMode,
-        paint: Paint,
-        mask: Option<Mask>,
+        paint: PaintHandle,
+        mask: Option<OwnedMask>,
     },
     PushLayer {
         thread_id: u8,
         clip_path: Option<Range<u32>>,
         clip_bbox: Option<RectU16>,
         blend_mode: BlendMode,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
         opacity: f32,
     },
     PopLayer,
@@ -952,10 +955,10 @@ mod tests {
     use crate::Level;
     use crate::color::palette::css::BLUE;
     use crate::dispatch::Dispatcher;
-    use crate::dispatch::multi_threaded::MultiThreadedDispatcher;
+    use crate::dispatch::multi_threaded::{MultiThreadedDispatcher, RenderTaskType};
     use crate::kurbo::{Affine, Rect, Shape};
     use crate::peniko::{BlendMode, Fill};
-    use vello_common::paint::{Paint, PremulColor};
+    use vello_common::paint::{PaintHandle, PremulColor};
 
     /// Ensure we don't cause a memory leak.
     #[test]
@@ -966,7 +969,7 @@ mod tests {
                 &Rect::new(0.0, 0.0, 50.0, 50.0).to_path(0.1),
                 Fill::NonZero,
                 Affine::IDENTITY,
-                Paint::Solid(PremulColor::from_alpha_color(BLUE)),
+                PaintHandle::Solid(PremulColor::from_alpha_color(BLUE)),
                 BlendMode::default(),
                 None,
                 None,
@@ -978,5 +981,24 @@ mod tests {
         assert_eq!(dispatcher.allocations.strips.entries.len(), 1);
         assert_eq!(dispatcher.allocations.render_tasks.entries.len(), 1);
         assert_eq!(dispatcher.allocations.recorded_commands.entries.len(), 1);
+    }
+
+    #[test]
+    fn fast_rect_is_dispatched_without_path_elements() {
+        let mut dispatcher = MultiThreadedDispatcher::new(100, 100, 2, Level::new());
+        let rect = Rect::new(10.25, 20.5, 70.75, 80.0);
+
+        dispatcher.fill_rect_fast(
+            &rect,
+            PaintHandle::Solid(PremulColor::from_alpha_color(BLUE)),
+            BlendMode::default(),
+            None,
+        );
+
+        assert!(dispatcher.allocation_group.path.is_empty());
+        assert!(matches!(
+            dispatcher.allocation_group.render_tasks.as_slice(),
+            [RenderTaskType::FillRect { rect: actual, .. }] if *actual == rect
+        ));
     }
 }

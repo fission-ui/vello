@@ -28,6 +28,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 use core::iter;
+use fearless_simd_macros::simd;
 use vello_common::TargetInit;
 use vello_common::color::AlphaColor;
 use vello_common::encode::{
@@ -39,8 +40,8 @@ use vello_common::fearless_simd::{
 };
 use vello_common::filter_effects::Filter;
 use vello_common::kurbo::Affine;
-use vello_common::mask::Mask;
-use vello_common::paint::{ImageResolver, ImageSource, Paint, PremulColor, Tint};
+use vello_common::mask::OwnedMask;
+use vello_common::paint::{ImageResolver, ImageSource, PaintHandle, PremulColor, Tint};
 use vello_common::pixmap::Pixmap;
 use vello_common::simd::Splat4thExt;
 use vello_common::tile::Tile;
@@ -49,7 +50,9 @@ use vello_common::util::{VecPool, f32_to_u8};
 #[doc(hidden)]
 pub use crate::coarse::PaintFillAttrs;
 #[doc(hidden)]
-pub use crate::util::Span;
+pub use crate::span::Span;
+#[doc(hidden)]
+pub use crate::span::TileAlignedSpan;
 pub use highp::F32Kernel;
 pub use lowp::U8Kernel;
 
@@ -61,6 +64,43 @@ pub(crate) const COLOR_COMPONENTS: usize = 4;
 
 /// Number of color components in a single column of a tile (height * components).
 pub(crate) const TILE_HEIGHT_COMPONENTS: usize = Tile::HEIGHT as usize * COLOR_COMPONENTS;
+
+/// A mask, sampled in the four rows of a strip.
+#[derive(Clone, Copy)]
+pub(crate) struct StripMask<'a> {
+    x: i32,
+    /// The row of the mask in each row of the strip, which is empty if the mask doesn't cover it.
+    rows: [&'a [u8]; 4],
+}
+
+impl<'a> StripMask<'a> {
+    /// Sample `mask` in the four rows starting at `y`.
+    pub(crate) fn new(owned: &'a OwnedMask, y: u16) -> Self {
+        let mask = &owned.mask;
+        let width = usize::from(mask.width());
+        let row = |offset: u16| -> &'a [u8] {
+            usize::try_from(i64::from(y) + i64::from(offset) - i64::from(owned.y))
+                .ok()
+                .filter(|y| *y < usize::from(mask.height()))
+                .map_or(&[], |y| &mask.data()[y * width..][..width])
+        };
+
+        Self {
+            x: owned.x,
+            rows: [row(0), row(1), row(2), row(3)],
+        }
+    }
+
+    /// Return the values of the mask in column `x`, which are 0 where it doesn't cover the
+    /// column.
+    #[inline(always)]
+    pub(crate) fn column(&self, x: u16) -> [u8; 4] {
+        let x = usize::try_from(i64::from(x) - i64::from(self.x)).ok();
+
+        self.rows
+            .map(|row| x.and_then(|x| row.get(x)).copied().unwrap_or(0))
+    }
+}
 
 /// Trait for numeric types used in fine rasterization.
 ///
@@ -273,15 +313,13 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
     ///
     /// Returns a painter that can render linear, radial, or sweep gradients based on
     /// pre-computed t values (gradient interpolation parameters).
+    #[simd]
     fn gradient_painter<'a>(
         simd: S,
         gradient: &'a EncodedGradient,
         t_vals: &'a [f32],
     ) -> impl Painter + 'a {
-        simd.vectorize(
-            #[inline(always)]
-            || GradientPainter::new(simd, gradient, t_vals),
-        )
+        GradientPainter::new(simd, gradient, t_vals)
     }
 
     /// Create a painter for rendering gradients with undefined region support.
@@ -291,20 +329,19 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
     ///
     /// This is intentionally a duplicate of the default [`FineKernel::gradient_painter`]
     /// implementation--the `U8Kernel` overrides that method, but not this one.
+    #[simd]
     fn gradient_painter_with_undefined<'a>(
         simd: S,
         gradient: &'a EncodedGradient,
         t_vals: &'a [f32],
     ) -> impl Painter + 'a {
-        simd.vectorize(
-            #[inline(always)]
-            || GradientPainter::new(simd, gradient, t_vals),
-        )
+        GradientPainter::new(simd, gradient, t_vals)
     }
     /// Create a painter for rendering axis-aligned nearest-neighbor images.
     ///
     /// Optimized painter for images with `Low` quality and no skewing component in their
     /// transform. This is the fastest image rendering path.
+    #[simd]
     fn plain_nn_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
@@ -312,16 +349,14 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
-        simd.vectorize(
-            #[inline(always)]
-            || PlainNNImagePainter::new(simd, image, pixmap, start_x, start_y),
-        )
+        PlainNNImagePainter::new(simd, image, pixmap, start_x, start_y)
     }
 
     /// Create a painter for rendering nearest-neighbor images with transforms.
     ///
     /// Similar to `plain_nn_image_painter`, but supports arbitrary affine transforms
     /// including skewing and rotation.
+    #[simd]
     fn nn_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
@@ -329,15 +364,13 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
-        simd.vectorize(
-            #[inline(always)]
-            || NNImagePainter::new(simd, image, pixmap, start_x, start_y),
-        )
+        NNImagePainter::new(simd, image, pixmap, start_x, start_y)
     }
 
     /// Create a painter for rendering images with `Medium` quality filtering.
     ///
     /// Uses bilinear filtering for smoother appearance than nearest-neighbor.
+    #[simd]
     fn medium_quality_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
@@ -345,15 +378,13 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
-        simd.vectorize(
-            #[inline(always)]
-            || FilteredImagePainter::<S, 1>::new(simd, image, pixmap, start_x, start_y),
-        )
+        FilteredImagePainter::<S, 1>::new(simd, image, pixmap, start_x, start_y)
     }
 
     /// Create a painter for rendering axis-aligned images with `Medium` quality filtering.
     ///
     /// Optimized painter for images with bilinear filtering and no skewing component.
+    #[simd]
     fn plain_medium_quality_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
@@ -361,15 +392,13 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
-        simd.vectorize(
-            #[inline(always)]
-            || FilteredImagePainter::<S, 1>::new(simd, image, pixmap, start_x, start_y),
-        )
+        FilteredImagePainter::<S, 1>::new(simd, image, pixmap, start_x, start_y)
     }
 
     /// Create a painter for rendering images with `High` quality filtering.
     ///
     /// Uses high-quality filtering for the best visual appearance.
+    #[simd]
     fn high_quality_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
@@ -377,26 +406,21 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
-        simd.vectorize(
-            #[inline(always)]
-            || FilteredImagePainter::<S, 2>::new(simd, image, pixmap, start_x, start_y),
-        )
+        FilteredImagePainter::<S, 2>::new(simd, image, pixmap, start_x, start_y)
     }
 
     /// Create a painter for rendering blurred rounded rectangles.
     ///
     /// Efficiently renders rounded rectangles with gaussian blur applied,
     /// computing the blur analytically rather than as a post-process.
+    #[simd]
     fn blurred_rounded_rectangle_painter(
         simd: S,
         rect: &EncodedBlurredRoundedRectangle,
         start_x: f64,
         start_y: f64,
     ) -> impl Painter {
-        simd.vectorize(
-            #[inline(always)]
-            || BlurredRoundedRectFiller::new(simd, rect, start_x, start_y),
-        )
+        BlurredRoundedRectFiller::new(simd, rect, start_x, start_y)
     }
     /// Apply a mask to the destination buffer.
     ///
@@ -450,10 +474,11 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
         src: impl Iterator<Item = Self::Composite>,
         blend_mode: BlendMode,
         alphas: Option<&[u8]>,
-        mask: Option<&Mask>,
+        mask: Option<&OwnedMask>,
     );
 
     /// Fill a row scratch span with a solid color, optionally modulated by per-pixel alphas.
+    #[inline(always)]
     fn fill_solid(simd: S, dest: &mut [Self::Numeric], color: PremulColor, alphas: Option<&[u8]>) {
         let color = Self::extract_color(color);
 
@@ -476,12 +501,19 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
 ) {
     let scene_y = region.row_idx as u16 * Tile::HEIGHT;
     let row = &bucketer.rows()[region.row_idx];
-    let span = Span::new(0, region.width());
+    let span = region.span().tile_aligned();
 
     fine.set_row_y(scene_y);
+    fine.set_origin(bucketer.viewport_origin());
+    fine.buffer_span = span;
     depth.clear();
 
     let has_cmds = !row.depth_cmds.is_empty() || !row.render_cmds.is_empty();
+    // Compositing nothing over the target leaves it unchanged, so skip the unpack/pack round trip.
+    // This matters for large targets that are only partially redrawn, such as glyph atlas pages.
+    if !has_cmds && matches!(target_init, TargetInit::SrcOver) {
+        return;
+    }
     let isolate_bg = root_is_blend_target
         && has_cmds
         && match target_init {
@@ -500,8 +532,9 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
         let attrs = &bucketer.paint_fill_attrs[cmd.attrs_idx as usize];
 
         depth.for_each_unset_run_and_write(cmd.bucket_range(), attrs.draw_id, |bucket_range| {
-            let span = bucket_range.span();
-            fine.paint_fill(span, attrs, resources, None);
+            if let Some(span) = bucket_range.span().intersect(fine.buffer_span) {
+                fine.paint_fill(span, attrs, resources, None);
+            }
         });
     }
 
@@ -528,9 +561,8 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
 pub struct Fine<S: Simd, T: FineKernel<S>> {
     /// The SIMD context used for vectorized operations.
     simd: S,
-    // TODO: If we make sure that strips never exceed the viewport, we can delete this.
-    /// Pixel span covered by the blend buffers.
-    buffer_span: Span,
+    /// The tile-aligned span of the region being rasterized, which commands are clipped to.
+    buffer_span: TileAlignedSpan,
     /// Stack of blend buffers for managing layers and composition.
     ///
     /// Each layer pushes a new buffer onto this stack, and layers are composited
@@ -557,7 +589,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         let scratch_len = usize::from(buffer_width) * TILE_HEIGHT_COMPONENTS;
         Self {
             simd,
-            buffer_span: Span::new(0, buffer_width),
+            buffer_span: TileAlignedSpan::try_from(Span::new(0, buffer_width)).unwrap(),
             blend_buffers: vec![vec![T::Numeric::ZERO; scratch_len]],
             buffer_pool: VecPool::new(false),
             paint_buf: Vec::new(),
@@ -571,11 +603,11 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         self.row_y = row_y;
     }
 
-    fn set_paint_offset(&mut self, paint_offset: (u16, u16)) {
-        self.origin = paint_offset;
+    fn set_origin(&mut self, origin: (u16, u16)) {
+        self.origin = origin;
     }
 
-    fn scratch_range(span: Span) -> core::ops::Range<usize> {
+    fn scratch_range(span: TileAlignedSpan) -> core::ops::Range<usize> {
         let start = usize::from(span.pixel_x()) * TILE_HEIGHT_COMPONENTS;
         let len = usize::from(span.pixel_width()) * TILE_HEIGHT_COMPONENTS;
         start..start + len
@@ -591,7 +623,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
     /// with a paint.
     fn init_uncovered_range(
         &mut self,
-        scratch_span: Span,
+        scratch_span: TileAlignedSpan,
         region: &mut Region<'_>,
         target_init: TargetInit<PremulColor>,
         depth: &DepthBuffer,
@@ -602,9 +634,22 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                     scratch_span,
                     #[inline]
                     |span| {
-                        let (x, end) = (span.pixel_x(), span.pixel_end());
-                        let mut region = region.sub_span(x, end - x);
-                        self.unpack(x, &mut region);
+                        if let Some(span) = span
+                            .as_span()
+                            // The pixmap we load from does not necessarily have a width that is
+                            // a multiple of the tile width! We therefore clamp and leave any
+                            // tail in the blend buffer uninitialized.
+                            .intersect(region.span())
+                        {
+                            let mut region = region.sub_span(
+                                // Spans are in scene coordinates, but `sub_span` takes an index into
+                                // the region's rows, whose index 0 is the region's first scene column
+                                // (e.g. 4 for an x offset of -4).
+                                span.pixel_x() - region.span().pixel_x(),
+                                span.pixel_width(),
+                            );
+                            self.unpack(&mut region);
+                        }
                     },
                 );
             }
@@ -615,8 +660,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                     scratch_span,
                     #[inline]
                     |span| {
-                        let (x, end) = (span.pixel_x(), span.pixel_end());
-                        let range = Self::scratch_range(Span::new(x, end - x));
+                        let range = Self::scratch_range(span);
                         self.blend_buffers.last_mut().unwrap()[range].fill(T::Numeric::ZERO);
                     },
                 );
@@ -627,8 +671,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                     scratch_span,
                     #[inline]
                     |span| {
-                        let (x, end) = (span.pixel_x(), span.pixel_end());
-                        let range = Self::scratch_range(Span::new(x, end - x));
+                        let range = Self::scratch_range(span);
                         T::copy_solid(
                             self.simd,
                             &mut self.blend_buffers.last_mut().unwrap()[range],
@@ -640,7 +683,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         }
     }
 
-    fn push_buf(&mut self, span: Option<Span>) {
+    fn push_buf(&mut self, span: Option<TileAlignedSpan>) {
         let mut buf = self.buffer_pool.take();
         // Reused vectors will retain their length, so in most cases this
         // will be a no-op.
@@ -663,17 +706,23 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
     #[doc(hidden)]
     pub fn pack(&self, region: &mut Region<'_>) {
         let width = usize::from(region.width());
+        let scene_x0 = usize::from(region.span().pixel_x());
         let scratch = self.blend_buffers.last().unwrap();
 
-        T::pack(self.simd, scratch, width, region);
+        T::pack(
+            self.simd,
+            &scratch[scene_x0 * TILE_HEIGHT_COMPONENTS..],
+            width,
+            region,
+        );
     }
 
     /// Reads the pixels of the target back into the buffer.
     ///
     /// This does the opposite of [`Fine::pack`].
     #[doc(hidden)]
-    pub fn unpack(&mut self, scratch_x_start: u16, region: &mut Region<'_>) {
-        let scratch_x = usize::from(scratch_x_start);
+    pub fn unpack(&mut self, region: &mut Region<'_>) {
+        let scene_x0 = usize::from(region.span().pixel_x());
         let width = usize::from(region.width());
         let scratch = self.blend_buffers.last_mut().unwrap();
 
@@ -681,7 +730,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
             self.simd,
             region,
             width,
-            &mut scratch[scratch_x * TILE_HEIGHT_COMPONENTS..],
+            &mut scratch[scene_x0 * TILE_HEIGHT_COMPONENTS..],
         );
     }
 
@@ -707,7 +756,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                     return;
                 };
 
-                let paint_fill = |fine: &mut Self, span: Span| {
+                let paint_fill = |fine: &mut Self, span: TileAlignedSpan| {
                     let alphas = cmd.alpha_idx().map(|alpha_idx| {
                         let alpha_offset = alpha_idx as usize
                             + usize::from(span.pixel_x() - cmd.span.pixel_x())
@@ -739,7 +788,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                 let attrs = &bucketer.layer_fill_attrs[cmd.attrs_idx as usize];
                 let alpha_buffer = resources.alpha_buffers[attrs.thread_idx as usize];
 
-                let layer_fill = |fine: &mut Self, span: Span| {
+                let layer_fill = |fine: &mut Self, span: TileAlignedSpan| {
                     let alphas = cmd.alpha_idx().map(|alpha_idx| {
                         let alpha_offset = alpha_idx as usize
                             + usize::from(span.pixel_x() - cmd.span.pixel_x())
@@ -769,7 +818,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         }
     }
 
-    fn opacity(&mut self, span: Span, opacity: f32) {
+    fn opacity(&mut self, span: TileAlignedSpan, opacity: f32) {
         let target = self.blend_buffers.last_mut().unwrap();
         let target = &mut target[Self::scratch_range(span)];
 
@@ -783,29 +832,14 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         );
     }
 
-    fn mask(&mut self, row_y: u16, span: Span, mask: &Mask) {
+    fn mask(&mut self, row_y: u16, span: TileAlignedSpan, mask: &OwnedMask) {
         let x = span.pixel_x();
         let width = span.pixel_width();
         let target = self.blend_buffers.last_mut().unwrap();
         let target = &mut target[Self::scratch_range(span)];
-        let y = u32::from(row_y) + u32x4::from_slice(self.simd, &[0, 1, 2, 3]);
+        let mask = StripMask::new(mask, row_y.saturating_add(self.origin.1));
         let iter = (x..x.saturating_add(width)).map(|x| {
-            let x_in_range = x < mask.width();
-
-            macro_rules! sample {
-                ($idx:expr) => {
-                    if x_in_range && (y[$idx] as u16) < mask.height() {
-                        mask.sample(x, y[$idx] as u16)
-                    } else {
-                        0
-                    }
-                };
-            }
-
-            let s1 = sample!(0);
-            let s2 = sample!(1);
-            let s3 = sample!(2);
-            let s4 = sample!(3);
+            let [s1, s2, s3, s4] = mask.column(x.saturating_add(self.origin.0));
 
             let samples = u8x16::from_slice(
                 self.simd,
@@ -822,10 +856,10 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
     fn layer_fill(
         &mut self,
         row_y: u16,
-        span: Span,
+        span: TileAlignedSpan,
         blend_mode: BlendMode,
         opacity: f32,
-        mask: Option<&Mask>,
+        mask: Option<&OwnedMask>,
         alphas: Option<&[u8]>,
     ) {
         if opacity != 1.0 {
@@ -863,25 +897,26 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
     #[doc(hidden)]
     pub fn paint_fill(
         &mut self,
-        span: Span,
+        span: TileAlignedSpan,
         attrs: &PaintFillAttrs,
         resources: FineResources<'_>,
         alphas: Option<&[u8]>,
     ) {
-        self.set_paint_offset(attrs.origin);
+        self.set_origin(attrs.origin);
         match &attrs.paint {
-            Paint::Solid(color) => {
+            PaintHandle::Solid(color) => {
                 self.solid_fill(span, *color, attrs, alphas);
             }
-            Paint::Indexed(index) => {
+            PaintHandle::Indexed(index) => {
                 self.indexed_fill(span, index.index(), attrs, resources, alphas);
             }
         }
     }
 
+    #[inline(always)]
     fn solid_fill(
         &mut self,
-        span: Span,
+        span: TileAlignedSpan,
         color: PremulColor,
         attrs: &PaintFillAttrs,
         alphas: Option<&[u8]>,
@@ -909,8 +944,8 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         T::blend(
             simd,
             &mut scratch[Self::scratch_range(span)],
-            x,
-            self.row_y,
+            x.saturating_add(self.origin.0),
+            self.row_y.saturating_add(self.origin.1),
             iter::repeat(color),
             attrs.blend_mode,
             alphas,
@@ -918,9 +953,10 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         );
     }
 
+    #[inline(never)]
     fn indexed_fill(
         &mut self,
-        span: Span,
+        span: TileAlignedSpan,
         paint_index: usize,
         attrs: &PaintFillAttrs,
         resources: FineResources<'_>,
@@ -980,8 +1016,8 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                         T::blend(
                             simd,
                             dest,
-                            x,
-                            y,
+                            sample_x,
+                            sample_y,
                             color_buf
                                 .chunks_exact(T::Composite::LENGTH)
                                 .map(|s| T::Composite::from_slice(simd, s)),
@@ -1048,7 +1084,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                     EncodedKind::Radial(kind) => {
                         calculate_t_vals(
                             simd,
-                            SimdRadialKind::new(simd, kind),
+                            SimdRadialKind::new(simd, *kind),
                             t_vals,
                             gradient,
                             sampler_x,
@@ -1072,7 +1108,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
             EncodedPaint::Image(image) => {
                 let pixmap = match &image.source {
                     ImageSource::Pixmap(pixmap) => pixmap.clone(),
-                    ImageSource::OpaqueId { id, .. } => {
+                    ImageSource::Atlas(id) => {
                         resources.image_resolver.resolve(*id).unwrap_or_else(|| {
                             log::error!("image {id:?} is not registered; drawing nothing");
                             alloc::sync::Arc::new(Pixmap::new(1, 1))
@@ -1173,7 +1209,7 @@ pub(crate) struct FineRenderParams {
     /// Scene/filter dimensions before clipping to the destination pixmap.
     pub(crate) scene_size: (u16, u16),
     /// Destination offset in the target pixmap.
-    pub(crate) target_offset: (u16, u16),
+    pub(crate) target_offset: (i32, i32),
 }
 
 /// A trait for objects that can render pixel data into buffers.
@@ -1268,7 +1304,7 @@ mod macros {
                     use crate::fine::NumericVec;
 
                     self.simd.vectorize(#[inline(always)] || {
-                        for chunk in buf.chunks_exact_mut(16) {
+                        for chunk in buf.as_chunks_mut::<16>().0 {
                             let next = self.next().unwrap();
                             let converted = u8x16::<S>::from_f32(next.simd, next);
                             converted.store_slice(chunk);
@@ -1278,7 +1314,7 @@ mod macros {
 
                 fn paint_f32(mut self, buf: &mut [f32]) {
                     self.simd.vectorize(#[inline(always)] || {
-                        for chunk in buf.chunks_exact_mut(16) {
+                        for chunk in buf.as_chunks_mut::<16>().0 {
                             let next = self.next().unwrap();
                             next.store_slice(chunk);
                         }
@@ -1297,7 +1333,7 @@ mod macros {
             impl<S: Simd> crate::fine::Painter for $($type_path)+ {
                 fn paint_u8(mut self, buf: &mut [u8]) {
                     self.simd.vectorize(#[inline(always)] || {
-                        for chunk in buf.chunks_exact_mut(16) {
+                        for chunk in buf.as_chunks_mut::<16>().0 {
                             let next = self.next().unwrap();
                             next.store_slice(chunk);
                         }
@@ -1309,7 +1345,7 @@ mod macros {
                     use crate::fine::NumericVec;
 
                     self.simd.vectorize(#[inline(always)] || {
-                        for chunk in buf.chunks_exact_mut(16) {
+                        for chunk in buf.as_chunks_mut::<16>().0 {
                             let next = self.next().unwrap();
                             let converted = f32x16::<S>::from_u8(next.simd, next);
                             converted.store_slice(chunk);

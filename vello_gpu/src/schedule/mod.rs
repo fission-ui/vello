@@ -134,16 +134,18 @@ use self::round::{
     BlendOp, FilterOp, FilterTextureRegions, Round, RoundStage, Rounds, SchedulePoint,
 };
 use crate::draw::{Draw, DrawBuffers, DrawBuilder, DrawState, RectU16Ext};
-use crate::filter::{FilterContext, FilterPassPlan, PreparedGpuFilter};
+use crate::filter::{FilterContext, FilterPassPlan};
 use crate::paint::PaintResolver;
 use crate::scene::RecordedDraw;
 use crate::schedule::allocate::AllocatedTextureRegion;
+#[cfg(feature = "wgpu")]
+use crate::target::DrawPassTarget;
 use crate::target::{
-    DrawPassTarget, DrawTarget, LayerTextureRegion, RootTarget, RoundBindings, TextureParity,
-    TextureRegion,
+    DrawTarget, LayerTextureRegion, RootTarget, RoundBindings, TextureParity, TextureRegion,
 };
 use crate::{IntermediateTextureError, RenderError, Scene, blend::BlendStrip};
 use alloc::vec::Vec;
+#[cfg(feature = "wgpu")]
 use core::mem::size_of;
 use vello_common::filter::FilterLayerPlacement;
 use vello_common::geometry::{RectU16, SizeU16};
@@ -152,6 +154,7 @@ use vello_common::record::{CommandRecorder, LayerProps, Node, RecordedLayer, Rec
 use vello_common::strip::visit_strip_fill_segments;
 use vello_common::strip_generator::StripStorage;
 use vello_common::tile::Tile;
+use vello_common::util::RectExt;
 
 const REGULAR_LAYER_KIND: RecordedLayerKind = RecordedLayerKind::Regular;
 
@@ -169,6 +172,7 @@ impl Schedule {
         storage: &mut ScheduleStorage,
         scene: &Scene,
         root_output_target: RootTarget,
+        visible_scene_area: Option<RectU16>,
         use_depth_buffer: bool,
         paint_resolver: PaintResolver<'_>,
         texture_size: SizeU16,
@@ -178,13 +182,7 @@ impl Schedule {
         storage.clear();
 
         let strip_storage = scene.strip_storage.borrow();
-        let scene_bbox = RectU16::new(
-            0,
-            0,
-            // Scene size is already snapped to tile coordinates.
-            scene.recorder.scene_size.width(),
-            scene.recorder.scene_size.height(),
-        );
+        let scene_bbox = visible_scene_area.map(RectExt::snap_to_tile_coordinates);
 
         let scheduler = Scheduler::new(
             &scene.recorder,
@@ -210,6 +208,41 @@ impl Schedule {
     pub(crate) fn intermediate_texture_requirements(&self) -> IntermediateTextureRequirements {
         self.intermediate_textures
     }
+}
+
+#[cfg(feature = "wgpu")]
+impl Schedule {
+    /// Visit draw counts in execution order, separately from any texture or blend passes.
+    fn strip_pass_counts<'a>(
+        &'a self,
+        buffers: &'a ScheduleBuffers,
+        target: RootTarget,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let opaque = DrawPassTarget::Root(target)
+            .enable_opaque()
+            .then(|| buffers.draw_buffers.opaque.strips().len());
+        opaque
+            .into_iter()
+            .chain(self.rounds.iter().flat_map(move |round| {
+                round
+                    .layer_passes(buffers)
+                    .filter_map(|pass| pass.draw)
+                    .chain(round.root_draw_pass(buffers, target))
+                    .map(|draw| draw.strips.len())
+            }))
+    }
+
+    /// The largest single pass must still fit if a frame requires multiple buffers.
+    pub(crate) fn largest_strip_pass_size(
+        &self,
+        buffers: &ScheduleBuffers,
+        target: RootTarget,
+    ) -> u64 {
+        self.strip_pass_counts(buffers, target)
+            .max()
+            .unwrap_or_default() as u64
+            * size_of::<crate::GpuStrip>() as u64
+    }
 
     /// Return the number of bytes needed to upload all scheduled strip draws once.
     pub(crate) fn strip_upload_size(
@@ -217,25 +250,8 @@ impl Schedule {
         buffers: &ScheduleBuffers,
         root_output_target: RootTarget,
     ) -> Option<u64> {
-        let mut strip_count = if DrawPassTarget::Root(root_output_target).enable_opaque() {
-            buffers.draw_buffers.opaque.strips().len()
-        } else {
-            0
-        };
-
-        for round in self.rounds.iter() {
-            for pass in round.layer_passes(buffers) {
-                if let Some(draw) = pass.draw {
-                    strip_count = strip_count.checked_add(draw.strips.len())?;
-                }
-            }
-            if let Some(draw) = round.root_draw_pass(buffers, root_output_target) {
-                strip_count = strip_count.checked_add(draw.strips.len())?;
-            }
-        }
-
-        u64::try_from(strip_count)
-            .ok()?
+        self.strip_pass_counts(buffers, root_output_target)
+            .try_fold(0_u64, |total, count| total.checked_add(count as u64))?
             .checked_mul(size_of::<crate::GpuStrip>() as u64)
     }
 
@@ -294,6 +310,7 @@ impl Schedule {
     }
 }
 
+#[cfg(feature = "wgpu")]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScheduleDiagnosticCounts {
     pub(crate) rounds: usize,
@@ -366,8 +383,8 @@ impl IntermediateTextureRequirements {
 struct Scheduler<'a, 'p> {
     /// Recorded scene graph and draws being scheduled.
     recorder: &'a CommandRecorder<RecordedDraw>,
-    /// Bounds of the root target in scene coordinates.
-    scene_bbox: RectU16,
+    /// Tile-aligned bounds of the scene that are visible in the root target, if any.
+    scene_bbox: Option<RectU16>,
     /// Strip data referenced by recorded path draws and clips.
     strip_storage: &'a StripStorage,
     /// Destination used for root-level draws.
@@ -388,7 +405,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
     /// Create a scheduler.
     fn new(
         recorder: &'a CommandRecorder<RecordedDraw>,
-        scene_bbox: RectU16,
+        scene_bbox: Option<RectU16>,
         strip_storage: &'a StripStorage,
         root_render_target: RootTarget,
         use_depth_buffer: bool,
@@ -435,12 +452,16 @@ impl<'a, 'p> Scheduler<'a, 'p> {
 
     /// Schedule the root command stream into the configured output target.
     fn schedule_root(&mut self, rounds: &mut Rounds) -> Result<(), RenderError> {
+        let Some(scene_bbox) = self.scene_bbox else {
+            return Ok(());
+        };
+
         let target = self.root_render_target;
 
         let mut state = TargetScheduleState::new(
             target,
             self.cursor.current_round(),
-            self.scene_bbox,
+            scene_bbox,
             self.use_depth_buffer,
         );
 
@@ -450,7 +471,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
             // user-provided view. Therefore, we need to simulate a layer push, do all the rendering
             // there and then blit back into the main frame buffer.
 
-            let opened_layer = self.open_root_layer();
+            let opened_layer = self.open_root_layer(scene_bbox);
             let layer = self.schedule_layer(opened_layer, rounds)?;
 
             // Schedule the blit back into the main framebuffer.
@@ -507,12 +528,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
             // First make sure that the child node is scheduled, in case it exists. Unlike for root
             // layers, we need to make sure to do this _before_ pushing any draws.
             // TODO: Similarly to Vello CPU, flatten this to avoid stack overflows for deep layers
-            let child = self.schedule_child_layer(
-                cmd,
-                layer.sample_placement.dest_bbox,
-                layer.texture_parity,
-                rounds,
-            )?;
+            let child = self.schedule_child_layer(cmd, layer.bbox, layer.texture_parity, rounds)?;
 
             // Keep this after `schedule_child_layer`: allocating lazily is what makes traversal
             // bottom-up with respect to memory, while still allowing compatible layers to batch.
@@ -535,14 +551,15 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         let region = target.schedule_state.draw_state.target;
 
         if let Some(filter) = target.filter {
+            let texture_parity = region.texture.target.texture_parity;
             let temporary = self.cursor.allocate_layer(LayerAllocationRequest::new(
                 region.texture.rect,
                 layer.kind,
-                region.texture.target.texture_parity.opposite(),
+                texture_parity.opposite(),
             ))?;
             let textures = FilterTextureRegions::new(region.texture, temporary.allocation.region);
 
-            if filter.data.needs_copy_pass() {
+            if self.storage.filter_context.needs_copy_pass(filter.clone()) {
                 self.cursor.require_scratch_texture();
             }
 
@@ -553,7 +570,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
                 // Then, we must wait until our reserved space in the atlas is available.
                 .max(SchedulePoint::start(temporary.round_idx))
                 // Finally, wait until we reach the filter stage.
-                .after(RoundStage::filter(region.texture.target.texture_parity));
+                .after(RoundStage::filter(texture_parity));
 
             // Now find the _actual_ schedule point that corresponds to a round that matches our
             // requirements for texture bindings.
@@ -561,13 +578,11 @@ impl<'a, 'p> Scheduler<'a, 'p> {
 
             rounds.ensure_exists(filter_point.round);
             rounds.round_mut(filter_point.round).push_filter_op(
-                region.texture.target.texture_parity,
+                texture_parity,
                 &mut self.storage.buffers,
                 FilterOp {
                     textures,
-                    filter_data_offset: filter.data_offset,
-                    filter_count: filter.count,
-                    gpu_filter: filter.data,
+                    primitives: filter,
                 },
             );
 
@@ -590,7 +605,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
     fn schedule_child_layer(
         &mut self,
         cmd: &Node,
-        parent_bounds: RectU16,
+        parent_bbox: RectU16,
         parent_parity: TextureParity,
         rounds: &mut Rounds,
     ) -> Result<Option<PreparedChild<'a>>, RenderError> {
@@ -600,31 +615,36 @@ impl<'a, 'p> Scheduler<'a, 'p> {
 
         let layer = &self.recorder.layers[layer_id as usize];
 
-        // TODO: Change recording so layers with empty bboxes are not emitted in the first place.
-        let mut bbox = if layer.bbox.is_empty() {
-            if layer.props.blend_mode.is_destructive() {
-                // Unlike in the non-destructive case, empty *destructive* layers are
-                // not a no-op, and we need to clear the whole parent region.
-                parent_bounds
-            } else {
-                return Ok(None);
-            }
-        } else {
-            layer.bbox
-        };
+        let clip_bbox = layer.props.clip_path.as_ref().map(|clip| clip.bbox);
+        let is_destructive = layer.props.blend_mode.is_destructive();
+        let mut bbox = layer.bbox;
 
         // We cannot do this for filter layers, because the filter needs to be applied to the whole
         // region _BEFORE_ applying clips. Instead, the clip is simply applied when sampling from
         // the filter layer. However, for non-filter layers, we can reduce the work to the clip
-        // bbox.
-        if matches!(layer.kind, RecordedLayerKind::Regular) {
-            bbox = layer
-                .props
-                .clip_path
-                .as_ref()
-                .map_or(bbox, |clip| bbox.intersect(clip.bbox));
+        // bbox and the part of the parent that is drawn to.
+        match &layer.kind {
+            RecordedLayerKind::Regular => {
+                bbox = clip_bbox
+                    .map_or(bbox, |clip| bbox.intersect(clip))
+                    .intersect(parent_bbox);
+            }
+            RecordedLayerKind::Filter { placement, .. } => {
+                // TODO: Also constrain filter layers to the input region needed for the visible
+                // part of the parent.
+                if !is_destructive && placement.dest_bbox().intersect(parent_bbox).is_empty() {
+                    return Ok(None);
+                }
+            }
         }
 
+        // Unlike in the non-destructive case, empty *destructive* layers are not a no-op, and we
+        // need to clear the parent region within the clip.
+        if bbox.is_empty() && is_destructive {
+            bbox = clip_bbox.map_or(parent_bbox, |clip| parent_bbox.intersect(clip));
+        }
+
+        // TODO: Change recording so layers with empty bboxes are not emitted in the first place.
         if bbox.is_empty() {
             return Ok(None);
         }
@@ -665,13 +685,13 @@ impl<'a, 'p> Scheduler<'a, 'p> {
     }
 
     /// Represent the root command stream as an intermediate layer that can be sampled.
-    fn open_root_layer(&self) -> OpenLayer<'a> {
+    fn open_root_layer(&self, scene_bbox: RectU16) -> OpenLayer<'a> {
         OpenLayer {
             cmds: &self.recorder.nodes,
             kind: &REGULAR_LAYER_KIND,
             texture_parity: TextureParity::Odd,
-            bbox: self.scene_bbox,
-            sample_placement: LayerSamplePlacement::regular(self.scene_bbox),
+            bbox: scene_bbox,
+            sample_placement: LayerSamplePlacement::regular(scene_bbox),
             target: None,
         }
     }
@@ -744,22 +764,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         // TODO: As mentioned elsewhere, we should change the recording so that such layers aren't
         // produced in the first place.
         if blend_bbox.is_empty() {
-            // This one needs a bit of special-casing compared to the other ones.
-            let round =
-                // Before deallocating, we need to make sure the child has been rendered
-                // in the first place.
-                child_layer.ready
-                // However, it's possible that in the meanwhile, we've advanced to a new round.
-                // We can't deallocate in the past, so we need to max it with the current round.
-                .round.max(self.cursor.current_round());
-
-            // If we choose `cursor.current_round`, there is no guarantee that the child layer
-            // texture is actually currently bound. Therefore, find a compatible round at or after
-            // that point.
-            let bindings = RoundBindings::new(child_layer.allocation.region.target);
-            let point = rounds.bind_at_or_after(SchedulePoint::start(round), bindings);
-
-            self.clear_and_release_allocation(child_layer.allocation, point.round, rounds);
+            self.release_unblended_layer(child_layer, rounds);
 
             return Ok(());
         }
@@ -795,8 +800,14 @@ impl<'a, 'p> Scheduler<'a, 'p> {
             u32::try_from(start).unwrap()..u32::try_from(end).unwrap()
         });
 
-        // TODO: We could add an optimization here that early exits early if clip strips
-        // is empty.
+        // `blend_bbox` only uses the clip's bounding box, which can include area the clip shape
+        // doesn't cover, so the clip may have no strips in it. A blend without any instances
+        // must not be scheduled.
+        if clip_strips.as_ref().is_some_and(|strips| strips.is_empty()) {
+            self.release_unblended_layer(child_layer, rounds);
+
+            return Ok(());
+        }
 
         let parent_texture_parity = parent_region.texture.target.texture_parity;
         self.cursor.require_scratch_texture();
@@ -836,6 +847,25 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         parent_state.ready = blend_point;
 
         Ok(())
+    }
+
+    /// Release a child layer whose blend would not affect any pixels of its parent.
+    fn release_unblended_layer(&mut self, child_layer: ScheduledLayer, rounds: &mut Rounds) {
+        let round =
+            // Before deallocating, we need to make sure the child has been rendered
+            // in the first place.
+            child_layer.ready
+            // However, it's possible that in the meanwhile, we've advanced to a new round.
+            // We can't deallocate in the past, so we need to max it with the current round.
+            .round.max(self.cursor.current_round());
+
+        // If we choose `cursor.current_round`, there is no guarantee that the child layer
+        // texture is actually currently bound. Therefore, find a compatible round at or after
+        // that point.
+        let bindings = RoundBindings::new(child_layer.allocation.region.target);
+        let point = rounds.bind_at_or_after(SchedulePoint::start(round), bindings);
+
+        self.clear_and_release_allocation(child_layer.allocation, point.round, rounds);
     }
 
     /// Compose a completed child by drawing it directly into its parent using source-over.
@@ -914,7 +944,8 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         if layer.target.is_none() {
             let filter = match layer.kind {
                 RecordedLayerKind::Filter { filter_data, .. } => {
-                    self.storage.filter_context.push(filter_data)
+                    Some(self.storage.filter_context.push(filter_data))
+                        .filter(|primitives| !primitives.is_empty())
                 }
                 RecordedLayerKind::Regular => None,
             };
@@ -1000,8 +1031,8 @@ impl LayerSamplePlacement {
 
     fn filter(placement: FilterLayerPlacement) -> Self {
         Self {
-            src_offset: (placement.src_x, placement.src_y),
-            dest_bbox: placement.dest_bbox,
+            src_offset: placement.src_origin(),
+            dest_bbox: placement.dest_bbox(),
         }
     }
 
@@ -1029,8 +1060,8 @@ impl LayerSamplePlacement {
 struct LayerTarget {
     /// Atlas allocation backing the layer.
     allocation: AllocatedTextureRegion,
-    /// Prepared filter applied after the layer's draws, if any.
-    filter: Option<PreparedGpuFilter>,
+    /// The range of the layer's filter primitives in the filter context, if any.
+    filter: Option<core::ops::Range<usize>>,
     /// Dependency state for operations targeting this layer.
     schedule_state: TargetScheduleState<LayerTextureRegion>,
 }

@@ -36,23 +36,35 @@ mod clip;
 mod compose;
 mod external_texture;
 mod filter;
+mod fuzz_regression;
 mod glyph;
+mod gpu_depth;
+mod gpu_schedule;
 mod gradient;
-mod hybrid_depth;
-mod hybrid_schedule;
 mod image;
-#[cfg(all(target_arch = "wasm32", feature = "webgl"))]
-mod image_atlas;
 mod issues;
 mod layer;
 mod mask;
 mod mix;
+mod offset;
 mod opacity;
-mod renderer;
+use vello_tests::renderer;
 mod scenes;
+mod shrink;
 mod target;
 #[macro_use]
 mod util;
 #[cfg(target_arch = "wasm32")]
 mod wasm_binary_invariants;
+#[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+mod webgl_texture_target;
+// Plain `#[test]`s, which don't run in the browser.
+#[cfg(not(target_arch = "wasm32"))]
+mod wgpu_external_texture;
+#[cfg(not(target_arch = "wasm32"))]
+mod wgpu_probe;
+#[cfg(not(target_arch = "wasm32"))]
+mod wgpu_resource_texture;
+#[cfg(not(target_arch = "wasm32"))]
+mod wgpu_texture_target;
 mod wide_tile;

@@ -22,6 +22,8 @@ Full documentation at https://github.com/orium/cargo-rdme -->
 <!-- Intra-doc links used in lib.rs should be evaluated here.
 See https://linebender.org/blog/doc-include/ for related discussion. -->
 
+[`BitmapGlyphProvider`]: https://docs.rs/glifo/latest/glifo/trait.BitmapGlyphProvider.html
+
 <!-- cargo-rdme start -->
 
 Glifo provides APIs for efficiently rendering glyphs and paint styles like underline.
@@ -40,7 +42,8 @@ Glifo is under rapid development. Consider it experimental for now. Its goals ar
 - `std` (enabled by default): Get floating point functions from the standard library
   (likely using your target's libc).
 - `libm`: Use floating point implementations from `libm`.
-- `png`: Enables PNG support for drawing bitmap glyphs.
+- `png`: Enables PNG support for drawing bitmap glyphs. Without it, PNG bitmap glyphs can
+  still be drawn from images supplied by a [`BitmapGlyphProvider`].
 
 At least one of `std` and `libm` is required.
 
@@ -65,9 +68,9 @@ The [Rust code of conduct] applies.
 
 Licensed under either of
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/license/mit>)
 
 at your option.
 
-[Rust code of conduct]: https://www.rust-lang.org/policies/code-of-conduct
+[Rust code of conduct]: https://rust-lang.org/policies/code-of-conduct/

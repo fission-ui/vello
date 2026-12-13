@@ -3,7 +3,59 @@
 
 //! Direct queue uploads for texture data used while encoding a render.
 
+use super::Diagnostic;
+use alloc::vec::Vec;
 use wgpu::{Extent3d, Origin3d, Queue, TexelCopyBufferLayout, Texture, TextureAspect};
+
+/// Pack only the used rows of an upstream `DataTexture`. A single whole-row
+/// slice can be uploaded directly, otherwise reuse the same scratch allocation
+/// for all paint chunks and the zero padding at the end of the last row.
+pub(super) fn write_texture_chunks<'a>(
+    queue: &Queue,
+    texture: &Texture,
+    data_len: usize,
+    bytes_per_texel: u32,
+    chunks: impl IntoIterator<Item = &'a [u8]>,
+    scratch: &mut Vec<u8>,
+    diagnostic: Diagnostic,
+) {
+    let pitch = texture.width() * bytes_per_texel;
+    let rows = data_len.div_ceil(pitch as usize);
+    let aligned_len = rows * pitch as usize;
+    let mut chunks = chunks.into_iter();
+    let first = chunks.next().unwrap_or_default();
+    let bytes = if first.len() == aligned_len {
+        first
+    } else {
+        scratch.clear();
+        scratch.reserve(aligned_len);
+        scratch.extend_from_slice(first);
+        for chunk in chunks {
+            scratch.extend_from_slice(chunk);
+        }
+        debug_assert_eq!(
+            scratch.len(),
+            data_len,
+            "texture chunks must fill the declared upload"
+        );
+        scratch.resize(aligned_len, 0);
+        scratch.as_slice()
+    };
+    write_texture_data(
+        queue,
+        texture,
+        Origin3d::ZERO,
+        bytes,
+        pitch,
+        rows as u32,
+        Extent3d {
+            width: texture.width(),
+            height: rows as u32,
+            depth_or_array_layers: 1,
+        },
+        diagnostic,
+    );
+}
 
 /// Upload CPU texture data directly to its destination texture.
 ///
@@ -22,7 +74,10 @@ pub(super) fn write_texture_data(
     let required_len = bytes_per_row as usize
         * rows_per_image.max(extent.height) as usize
         * extent.depth_or_array_layers as usize;
-    debug_assert!(data.len() >= required_len);
+    debug_assert!(
+        data.len() >= required_len,
+        "texture upload is too short for the specified row pitch and extent"
+    );
 
     if let Some(diagnostic) = diagnostic {
         diagnostic(536, data.len().try_into().unwrap_or(u32::MAX));

@@ -7,29 +7,31 @@ use super::{Backend, IntermediateTextureAllocations, Schedule, ScheduleStorage};
 use crate::paint::PaintResolver;
 use crate::schedule::round::DrawPass;
 use crate::target::RootTarget;
-use crate::{RenderError, Scene};
+use crate::{Layer, RenderError, Scene};
 use alloc::vec;
 use alloc::vec::Vec;
+use vello_common::draw::{Clip, FillDraw};
 use vello_common::filter_effects::Filter;
 use vello_common::geometry::{RectU16, SizeU16};
-use vello_common::kurbo::{Rect, Shape};
+use vello_common::kurbo::{Affine, Rect, Shape};
 use vello_common::peniko::BlendMode;
 use vello_common::peniko::color::palette::css::BLUE;
 
 pub(super) struct SceneCase {
     pub(super) scene: Scene,
+    pub(super) visible_scene_area: Option<RectU16>,
 }
 
 impl SceneCase {
     pub(super) fn new(width: u16, height: u16) -> Self {
         Self {
             scene: Scene::new(width, height),
+            visible_scene_area: Some(RectU16::new(0, 0, width, height)),
         }
     }
 
     pub(super) fn draw(&mut self, rect: Rect, alpha: f32) {
-        self.scene.set_paint(BLUE.with_alpha(alpha));
-        self.scene.fill_rect(&rect);
+        self.scene.fill(FillDraw::new(rect, BLUE.with_alpha(alpha)));
     }
 
     pub(super) fn draw_at(&mut self, x: f64, alpha: f32) {
@@ -48,8 +50,13 @@ impl SceneCase {
         f: impl FnOnce(&mut Self),
     ) {
         let clip = clip.map(|rect| rect.to_path(0.1));
-        self.scene
-            .push_layer(clip.as_ref(), blend_mode, None, None, filter);
+        let layer = Layer {
+            clip: clip.as_ref().map(Clip::new),
+            blend_mode: blend_mode.unwrap_or_default(),
+            filter,
+            ..Layer::default()
+        };
+        self.scene.push_layer(layer, Affine::IDENTITY);
         f(self);
         self.scene.pop_layer();
     }
@@ -68,8 +75,9 @@ impl SceneCase {
             &mut storage,
             &self.scene,
             root_target,
+            self.visible_scene_area,
             use_depth_buffer,
-            PaintResolver::new(encoded, &offsets),
+            PaintResolver::new(encoded, &offsets, &[]),
             texture_size,
             IntermediateTextureAllocations::default(),
             Some(max_textures),
@@ -96,8 +104,9 @@ impl SceneCase {
             storage,
             &self.scene,
             root_target,
+            self.visible_scene_area,
             use_depth_buffer,
-            PaintResolver::new(encoded, &offsets),
+            PaintResolver::new(encoded, &offsets, &[]),
             texture_size,
             IntermediateTextureAllocations::default(),
             Some(max_textures),

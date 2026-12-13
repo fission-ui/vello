@@ -1,14 +1,15 @@
 // Copyright 2025 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::fine::default_blend;
+use crate::fine::{NoOpImageResolver, default_blend};
 use criterion::{Bencher, Criterion};
 use vello_common::color::palette::css::ROYAL_BLUE;
 use vello_common::encode::EncodedPaint;
 use vello_common::fearless_simd::Simd;
-use vello_common::paint::{NoOpImageResolver, Paint, PremulColor};
+use vello_common::paint::{PaintHandle, PremulColor};
 use vello_common::peniko::BlendMode;
-use vello_cpu::fine::{Fine, FineKernel, FineResources, PaintFillAttrs, Span};
+use vello_cpu::fine::{Fine, FineKernel, FineResources, PaintFillAttrs};
+use vello_cpu::span::{Span, TileAlignedSpan};
 use vello_dev_macros::vello_bench;
 
 pub fn fill(c: &mut Criterion) {
@@ -20,7 +21,7 @@ pub fn fill(c: &mut Criterion) {
 
 #[vello_bench]
 pub fn opaque_short<S: Simd, N: FineKernel<S>>(b: &mut Bencher<'_>, fine: &mut Fine<S, N>) {
-    let paint = Paint::Solid(PremulColor::from_alpha_color(ROYAL_BLUE));
+    let paint = PaintHandle::Solid(PremulColor::from_alpha_color(ROYAL_BLUE));
     let width = 32;
 
     fill_single(&paint, &[], width, b, default_blend(), fine);
@@ -28,7 +29,7 @@ pub fn opaque_short<S: Simd, N: FineKernel<S>>(b: &mut Bencher<'_>, fine: &mut F
 
 #[vello_bench]
 pub fn opaque_long<S: Simd, N: FineKernel<S>>(b: &mut Bencher<'_>, fine: &mut Fine<S, N>) {
-    let paint = Paint::Solid(PremulColor::from_alpha_color(ROYAL_BLUE));
+    let paint = PaintHandle::Solid(PremulColor::from_alpha_color(ROYAL_BLUE));
     let width = 256;
 
     fill_single(&paint, &[], width, b, default_blend(), fine);
@@ -36,7 +37,7 @@ pub fn opaque_long<S: Simd, N: FineKernel<S>>(b: &mut Bencher<'_>, fine: &mut Fi
 
 #[vello_bench]
 pub fn transparent_short<S: Simd, N: FineKernel<S>>(b: &mut Bencher<'_>, fine: &mut Fine<S, N>) {
-    let paint = Paint::Solid(PremulColor::from_alpha_color(ROYAL_BLUE.with_alpha(0.3)));
+    let paint = PaintHandle::Solid(PremulColor::from_alpha_color(ROYAL_BLUE.with_alpha(0.3)));
     let width = 32;
 
     fill_single(&paint, &[], width, b, default_blend(), fine);
@@ -44,14 +45,14 @@ pub fn transparent_short<S: Simd, N: FineKernel<S>>(b: &mut Bencher<'_>, fine: &
 
 #[vello_bench]
 pub fn transparent_long<S: Simd, N: FineKernel<S>>(b: &mut Bencher<'_>, fine: &mut Fine<S, N>) {
-    let paint = Paint::Solid(PremulColor::from_alpha_color(ROYAL_BLUE.with_alpha(0.3)));
+    let paint = PaintHandle::Solid(PremulColor::from_alpha_color(ROYAL_BLUE.with_alpha(0.3)));
     let width = 256;
 
     fill_single(&paint, &[], width, b, default_blend(), fine);
 }
 
 pub(crate) fn fill_single<S: Simd, N: FineKernel<S>>(
-    paint: &Paint,
+    paint: &PaintHandle,
     encoded_paints: &[EncodedPaint],
     width: u16,
     b: &mut Bencher<'_>,
@@ -69,7 +70,7 @@ pub(crate) fn fill_single<S: Simd, N: FineKernel<S>>(
 
     b.iter(|| {
         fine.paint_fill(
-            Span::new(0, width),
+            TileAlignedSpan::try_from(Span::new(0, width)).unwrap(),
             &attrs,
             FineResources {
                 alpha_buffers: &[],

@@ -4,21 +4,21 @@
 //! SVG rendering example for headless rendering
 //!
 //! This example demonstrates rendering an SVG file without a window or display.
-//! It takes an input SVG file and renders it to a PNG file using the hybrid CPU/GPU renderer.
+//! It takes an input SVG file and renders it to a PNG file using the GPU renderer.
 
 use std::io::BufWriter;
 use vello_common::kurbo::{Affine, Stroke};
 use vello_common::peniko::ImageAlphaType;
 use vello_common::pico_svg::{Item, PicoSvg};
 use vello_common::pixmap::{PixelMetadata, Pixmap};
-use vello_gpu::{DimensionConstraints, Scene};
+use vello_gpu::{DimensionConstraints, FillDraw, Scene, StrokeDraw};
 
 /// Main entry point for the headless rendering example.
 /// Takes two command line arguments:
 /// - Input SVG filename to render
 /// - Output PNG filename to save the rendered result
 ///
-/// Renders the SVG using the hybrid CPU/GPU renderer and saves the output as a PNG file.
+/// Renders the SVG using the GPU renderer and saves the output as a PNG file.
 fn main() {
     pollster::block_on(run());
 }
@@ -48,6 +48,7 @@ async fn run() {
         power_preference: wgpu::PowerPreference::default(),
         force_fallback_adapter: false,
         compatible_surface: None,
+        ..Default::default()
     }))
     .expect("Failed to find an appropriate adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -77,6 +78,7 @@ async fn run() {
     // Create renderer and render the scene to the texture
     let (mut renderer, mut resources) = vello_gpu::Renderer::new(
         &device,
+        &queue,
         &vello_gpu::RenderTargetConfig {
             format: texture.format(),
             width,
@@ -84,7 +86,7 @@ async fn run() {
         },
     );
     let render_size = vello_gpu::RenderSize { width, height };
-    let depth_texture_view = vello_gpu::Renderer::create_depth_texture_view(&device, &render_size);
+    let depth_texture_view = renderer.create_depth_texture_view(&render_size);
     // Copy texture to buffer
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("Vello Render To Buffer"),
@@ -93,14 +95,13 @@ async fn run() {
         .render(
             &scene,
             &mut resources,
-            &device,
-            &queue,
             &mut encoder,
-            &render_size,
-            &texture_view,
-            Some(&depth_texture_view),
+            vello_gpu::RenderTarget {
+                view: &texture_view,
+                depth_view: Some(&depth_texture_view),
+            },
             &vello_gpu::TextureBindings::new(),
-            vello_gpu::TargetInit::Clear(vello_gpu::ClearSettings::default()),
+            vello_gpu::RenderOptions::default(),
         )
         .unwrap();
 
@@ -151,6 +152,7 @@ async fn run() {
     for row in texture_copy_buffer
         .slice(..)
         .get_mapped_range()
+        .unwrap()
         .chunks_exact(bytes_per_row as usize)
     {
         img_data.extend_from_slice(&row[0..usize::from(width) * 4]);
@@ -172,22 +174,20 @@ async fn run() {
 }
 
 fn render_svg(ctx: &mut Scene, items: &[Item], transform: Affine) {
-    ctx.set_transform(transform);
     for item in items {
         match item {
             Item::Fill(fill_item) => {
-                ctx.set_paint(fill_item.color);
-                ctx.fill_path(&fill_item.path);
+                ctx.fill(FillDraw::new(&fill_item.path, fill_item.color).with_transform(transform));
             }
             Item::Stroke(stroke_item) => {
                 let style = Stroke::new(stroke_item.width);
-                ctx.set_stroke(style);
-                ctx.set_paint(stroke_item.color);
-                ctx.stroke_path(&stroke_item.path);
+                ctx.stroke(
+                    StrokeDraw::new(&stroke_item.path, &style, stroke_item.color)
+                        .with_transform(transform),
+                );
             }
             Item::Group(group_item) => {
                 render_svg(ctx, &group_item.children, transform * group_item.affine);
-                ctx.set_transform(transform);
             }
         }
     }

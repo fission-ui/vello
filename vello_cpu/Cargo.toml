@@ -1,14 +1,14 @@
 [package]
 workspace = ".."
 name = "fission-vello-cpu"
-version = "0.2.0-fission.1"
+version = "0.5.0-fission.1"
 description = "A CPU-based renderer for Vello, optimized for SIMD and multithreaded execution."
 categories = ["rendering", "graphics"]
 keywords = ["2d", "vector-graphics"]
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-repository = "https://github.com/worka-ai/vello"
+repository = "https://github.com/fission-ui/vello"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -25,6 +25,9 @@ glifo = { workspace = true, default-features = false, optional = true }
 vello_common = { workspace = true }
 log = { workspace = true }
 hashbrown = { workspace = true }
+# Required by `#[simd]`, whose expansion refers to `fearless_simd` by name.
+fearless_simd = { workspace = true }
+fearless_simd_macros = { workspace = true }
 png = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 ordered-channel = { workspace = true, optional = true, features = ["crossbeam-channel"] }

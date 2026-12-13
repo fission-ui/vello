@@ -3,12 +3,12 @@
 
 //! Paints for drawing shapes.
 
-use crate::blurred_rounded_rect::BlurredRoundedRectangle;
+use crate::blurred_rounded_rect::BlurredRoundedRect;
 use crate::color::palette::css::BLACK;
 use crate::color::{ColorSpaceTag, HueDirection, Srgb, gradient};
 use crate::kurbo::{Affine, Point, Vec2};
 use crate::math::{FloatExt, compute_erf7};
-use crate::paint::{Image, ImageSource, IndexedPaint, Paint, PremulColor, Tint, TintMode};
+use crate::paint::{Image, ImageSource, IndexedPaint, PaintHandle, PremulColor, Tint, TintMode};
 use crate::peniko::{ColorStop, ColorStops, Extend, Gradient, GradientKind, ImageQuality};
 use crate::util::f32_to_u8;
 use alloc::borrow::Cow;
@@ -18,8 +18,10 @@ use alloc::vec::Vec;
 use bytemuck::Pod;
 #[cfg(not(feature = "multithreading"))]
 use core::cell::OnceCell;
+use core::f32::consts::SQRT_2;
 use core::hash::{Hash, Hasher};
 use fearless_simd::{Simd, SimdBase, SimdFloat, SimdFrom, f32x4, f32x16, mask32x16};
+use fearless_simd_macros::simd;
 use peniko::color::cache_key::{BitEq, BitHash, CacheKey};
 use peniko::color::gradient_unpremultiplied;
 use peniko::{
@@ -54,12 +56,15 @@ fn exp(val: f32) -> f32 {
 pub trait EncodeExt: private::Sealed {
     /// Encode the paint and push it into a vector of encoded paints, returning
     /// the corresponding paint in the process. This will also validate the paint.
+    ///
+    /// Returns `None` if `transform` is not invertible: the paint then collapses to a line or a
+    /// point and covers no pixels, so the draw should be skipped entirely.
     fn encode_into(
         &self,
         paints: &mut Vec<EncodedPaint>,
         transform: Affine,
         tint: Option<Tint>,
-    ) -> Paint;
+    ) -> Option<PaintHandle>;
 }
 
 impl EncodeExt for Gradient {
@@ -69,10 +74,12 @@ impl EncodeExt for Gradient {
         paints: &mut Vec<EncodedPaint>,
         transform: Affine,
         _tint: Option<Tint>,
-    ) -> Paint {
-        // First make sure that the gradient is valid and not degenerate.
+    ) -> Option<PaintHandle> {
+        let inverse_transform = invert_paint_transform(transform)?;
+
+        // Make sure that the gradient is valid and not degenerate.
         if let Err(paint) = validate(self) {
-            return paint;
+            return Some(paint);
         }
 
         let mut may_have_transparency = self.stops.iter().any(|s| s.color.components[3] != 1.0);
@@ -148,14 +155,7 @@ impl EncodeExt for Gradient {
                         let focal_data =
                             FocalData::create(r0 / d_center, r1 / d_center, &mut base_transform);
 
-                        let fp0 = 1.0 / focal_data.fr1;
-                        let fp1 = focal_data.f_focal_x;
-
-                        RadialKind::Focal {
-                            focal_data,
-                            fp0,
-                            fp1,
-                        }
+                        RadialKind::focal(&focal_data)
                     }
                 };
 
@@ -198,7 +198,7 @@ impl EncodeExt for Gradient {
         // First we need to account for the base transform of the shader, then
         // we need to apply the _inverse_ paint transform to the point so that we can account
         // for the paint transform of the render context.
-        let transform = base_transform * transform.inverse();
+        let transform = base_transform * inverse_transform;
 
         // One possible approach to calculating the positions would be to apply the above
         // transform to each rendered pixel. Instead, renderers apply the transform to the first
@@ -212,6 +212,7 @@ impl EncodeExt for Gradient {
         let cache_key = CacheKey(GradientCacheKey {
             stops: self.stops.clone(),
             interpolation_cs: self.interpolation_cs,
+            interpolation_alpha_space: self.interpolation_alpha_space,
             hue_direction: self.hue_direction,
         });
 
@@ -234,14 +235,14 @@ impl EncodeExt for Gradient {
         let idx = paints.len();
         paints.push(encoded.into());
 
-        Paint::Indexed(IndexedPaint::new(idx))
+        Some(PaintHandle::Indexed(IndexedPaint::new(idx)))
     }
 }
 
 /// Returns a fallback paint in case the gradient is invalid.
 ///
 /// The paint will be either black or contain the color of the first stop of the gradient.
-fn validate(gradient: &Gradient) -> Result<(), Paint> {
+fn validate(gradient: &Gradient) -> Result<(), PaintHandle> {
     let black = Err(BLACK.into());
 
     // Gradients need at least two stops.
@@ -482,7 +483,7 @@ impl EncodeExt for Image {
         paints: &mut Vec<EncodedPaint>,
         transform: Affine,
         mut tint: Option<Tint>,
-    ) -> Paint {
+    ) -> Option<PaintHandle> {
         let idx = paints.len();
 
         let mut sampler = self.sampler;
@@ -511,7 +512,7 @@ impl EncodeExt for Image {
             sampler.quality = ImageQuality::Low;
         }
 
-        let transform = transform.inverse();
+        let transform = invert_paint_transform(transform)?;
 
         let (x_advance, y_advance) = x_y_advances(&transform);
 
@@ -531,7 +532,7 @@ impl EncodeExt for Image {
 
         paints.push(EncodedPaint::Image(encoded));
 
-        Paint::Indexed(IndexedPaint::new(idx))
+        Some(PaintHandle::Indexed(IndexedPaint::new(idx)))
     }
 }
 
@@ -557,7 +558,7 @@ impl EncodedPaint {
     }
 }
 
-impl Paint {
+impl PaintHandle {
     /// Returns whether this paint may produce non-opaque pixels.
     pub fn may_have_transparency(&self, encoded_paints: &[EncodedPaint]) -> bool {
         match self {
@@ -700,24 +701,73 @@ pub enum RadialKind {
     },
     /// A general, two-point conical gradient.
     Focal {
-        /// The focal data  (from the Skia implementation).
-        focal_data: FocalData,
+        /// How the gradient position is computed.
+        kind: FocalKind,
         /// The `fp0` value (from the Skia implementation).
         fp0: f32,
-        /// The `fp1` value (from the Skia implementation).
-        fp1: f32,
+        /// The scale applied to the computed gradient position.
+        scale: f32,
+        /// The bias added to the scaled gradient position.
+        bias: f32,
     },
 }
 
 impl RadialKind {
+    /// Create a focal radial gradient from the given focal data.
+    pub fn focal(focal_data: &FocalData) -> Self {
+        let is_flipped = 1.0 - focal_data.f_focal_x < 0.0;
+        let kind = if focal_data.is_focal_on_circle() {
+            FocalKind::OnCircle
+        } else if focal_data.is_well_behaved() {
+            FocalKind::WellBehaved
+        } else {
+            FocalKind::General {
+                negate_root: focal_data.is_swapped() || is_flipped,
+            }
+        };
+
+        let sign = if is_flipped { -1.0 } else { 1.0 };
+        let offset = if focal_data.is_natively_focal() {
+            0.0
+        } else {
+            focal_data.f_focal_x
+        };
+        let (scale, bias) = if focal_data.is_swapped() {
+            (-sign, 1.0 - offset)
+        } else {
+            (sign, offset)
+        };
+
+        Self::Focal {
+            kind,
+            fp0: 1.0 / focal_data.fr1,
+            scale,
+            bias,
+        }
+    }
+
     /// Whether the gradient is undefined at any location.
     pub fn has_undefined(&self) -> bool {
         match self {
             Self::Radial { .. } => false,
             Self::Strip { .. } => true,
-            Self::Focal { focal_data, .. } => !focal_data.is_well_behaved(),
+            Self::Focal { kind, .. } => *kind != FocalKind::WellBehaved,
         }
     }
+}
+
+/// How the position of a focal radial gradient is computed.
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub enum FocalKind {
+    /// The focal point lies on the end circle.
+    OnCircle,
+    /// The gradient is defined at every location.
+    WellBehaved,
+    /// The gradient is only defined at some locations.
+    General {
+        /// Whether to take the negative square root.
+        negate_root: bool,
+    },
 }
 
 /// Computed properties of a sweep gradient.
@@ -798,6 +848,8 @@ pub struct GradientCacheKey {
     pub stops: ColorStops,
     /// Color space used for interpolation.
     pub interpolation_cs: ColorSpaceTag,
+    /// Alpha space used for interpolation.
+    pub interpolation_alpha_space: InterpolationAlphaSpace,
     /// Hue direction used for interpolation.
     pub hue_direction: HueDirection,
 }
@@ -806,15 +858,17 @@ impl BitHash for GradientCacheKey {
     fn bit_hash<H: Hasher>(&self, state: &mut H) {
         self.stops.bit_hash(state);
         core::mem::discriminant(&self.interpolation_cs).hash(state);
+        core::mem::discriminant(&self.interpolation_alpha_space).hash(state);
         core::mem::discriminant(&self.hue_direction).hash(state);
     }
 }
 
 impl BitEq for GradientCacheKey {
     fn bit_eq(&self, other: &Self) -> bool {
-        self.stops.bit_eq(&other.stops)
-            && self.interpolation_cs == other.interpolation_cs
+        self.interpolation_cs == other.interpolation_cs
+            && self.interpolation_alpha_space == other.interpolation_alpha_space
             && self.hue_direction == other.hue_direction
+            && self.stops.bit_eq(&other.stops)
     }
 }
 
@@ -842,8 +896,8 @@ pub struct EncodedBlurredRoundedRectangle {
     pub recip_exponent: f32,
     /// An component for computing the blur effect.
     pub scale: f32,
-    /// An component for computing the blur effect.
-    pub std_dev_inv: f32,
+    /// `1 / (std_dev * √2)`, the factor the blur's `erf` terms scale a distance by.
+    pub recip_erf_scale: f32,
     /// An component for computing the blur effect.
     pub min_edge: f32,
     /// An component for computing the blur effect.
@@ -871,15 +925,14 @@ pub struct EncodedBlurredRoundedRectangle {
     pub y_advance: Vec2,
 }
 
-impl private::Sealed for BlurredRoundedRectangle {}
-
-impl EncodeExt for BlurredRoundedRectangle {
-    fn encode_into(
+impl BlurredRoundedRect {
+    /// Encode the rectangle into `paints`.
+    pub fn encode_into(
         &self,
         paints: &mut Vec<EncodedPaint>,
         transform: Affine,
-        _tint: Option<Tint>,
-    ) -> Paint {
+        invert: bool,
+    ) -> Option<PaintHandle> {
         let rect = {
             // Ensure rectangle has positive width/height.
             let mut rect = self.rect;
@@ -895,7 +948,8 @@ impl EncodeExt for BlurredRoundedRectangle {
             rect
         };
 
-        let transform = Affine::translate((-rect.x0, -rect.y0)) * transform.inverse();
+        let transform =
+            Affine::translate((-rect.x0, -rect.y0)) * invert_paint_transform(transform)?;
 
         let (x_advance, y_advance) = x_y_advances(&transform);
 
@@ -903,28 +957,30 @@ impl EncodeExt for BlurredRoundedRectangle {
         let height = rect.height() as f32;
         let radius = self.radius.min(0.5 * width.min(height));
 
+        // The approximation's constants are fitted to `erf(x / s)`, a Gaussian with standard
+        // deviation `s / √2`, so every term takes `s = std_dev * √2`.
         // To avoid divide by 0; potentially should be a bigger number for antialiasing.
-        let std_dev = self.std_dev.max(1e-6);
+        let erf_scale = SQRT_2 * self.std_dev.max(1e-6);
 
         let min_edge = width.min(height);
         let rmax = 0.5 * min_edge;
-        let r0 = radius.hypot(std_dev * 1.15).min(rmax);
-        let r1 = radius.hypot(std_dev * 2.0).min(rmax);
+        let r0 = radius.hypot(erf_scale * 1.15).min(rmax);
+        let r1 = radius.hypot(erf_scale * 2.0).min(rmax);
 
         let exponent = 2.0 * r1 / r0;
 
-        let std_dev_inv = std_dev.recip();
+        let recip_erf_scale = erf_scale.recip();
 
         // Pull in long end (make less eccentric).
         let delta = 1.25
-            * std_dev
-            * (exp(-(0.5 * std_dev_inv * width).powi(2))
-                - exp(-(0.5 * std_dev_inv * height).powi(2)));
+            * erf_scale
+            * (exp(-(0.5 * recip_erf_scale * width).powi(2))
+                - exp(-(0.5 * recip_erf_scale * height).powi(2)));
         let w = width + delta.min(0.0);
         let h = height - delta.max(0.0);
 
         let recip_exponent = exponent.recip();
-        let scale = 0.5 * compute_erf7(std_dev_inv * 0.5 * (w.max(h) - 0.5 * radius));
+        let scale = 0.5 * compute_erf7(recip_erf_scale * 0.5 * (w.max(h) - 0.5 * radius));
 
         let encoded = EncodedBlurredRoundedRectangle {
             exponent,
@@ -933,9 +989,9 @@ impl EncodeExt for BlurredRoundedRectangle {
             height,
             scale,
             r1,
-            std_dev_inv,
+            recip_erf_scale,
             min_edge,
-            invert: self.invert,
+            invert,
             color: PremulColor::from_alpha_color(self.color),
             w,
             h,
@@ -947,7 +1003,7 @@ impl EncodeExt for BlurredRoundedRectangle {
         let idx = paints.len();
         paints.push(encoded.into());
 
-        Paint::Indexed(IndexedPaint::new(idx))
+        Some(PaintHandle::Indexed(IndexedPaint::new(idx)))
     }
 }
 
@@ -1018,11 +1074,9 @@ pub struct GradientLut<T: GradientLutExt> {
 
 impl<T: GradientLutExt> GradientLut<T> {
     /// Create a new lookup table.
+    #[simd]
     fn new<S: Simd>(simd: S, ranges: &[GradientRange]) -> Self {
-        simd.vectorize(
-            #[inline(always)]
-            || Self::new_inner(simd, ranges),
-        )
+        Self::new_inner(simd, ranges)
     }
 
     #[inline(always)]
@@ -1154,6 +1208,16 @@ fn determine_lut_size(ranges: &[GradientRange]) -> usize {
     stop_len.max(min_size)
 }
 
+/// Invert the transform mapping paint space to device space.
+///
+/// Returns `None` for singular (or non-finite) transforms, where kurbo's `inverse` yields NaN
+/// coefficients. Those would otherwise reach the samplers, whose NaN handling differs between
+/// scalar, SIMD and GPU backends.
+pub fn invert_paint_transform(transform: Affine) -> Option<Affine> {
+    let inverse = transform.inverse();
+    inverse.is_finite().then_some(inverse)
+}
+
 mod private {
     #[expect(unnameable_types, reason = "Sealed trait pattern.")]
     pub trait Sealed {}
@@ -1164,13 +1228,18 @@ mod private {
 #[cfg(test)]
 mod tests {
     use super::{EncodeExt, EncodedPaint, Gradient};
+    use crate::TextureId;
+    use crate::blurred_rounded_rect::BlurredRoundedRect;
     use crate::color::DynamicColor;
     use crate::color::palette::css::{BLACK, BLUE, GREEN};
-    use crate::kurbo::{Affine, Point};
-    use crate::paint::{Image, ImageId, ImageSource, Tint, TintMode};
+    use crate::kurbo::{Affine, Point, Rect};
+    use crate::paint::{Image, ImageSource, TextureRegion, Tint, TintMode};
     use crate::peniko::{ColorStop, ColorStops};
     use alloc::vec;
-    use peniko::{Color, ImageSampler, LinearGradientPosition, RadialGradientPosition};
+    use peniko::{
+        Color, ImageSampler, InterpolationAlphaSpace, LinearGradientPosition,
+        RadialGradientPosition,
+    };
     use smallvec::smallvec;
 
     #[test]
@@ -1188,8 +1257,46 @@ mod tests {
 
         assert_eq!(
             gradient.encode_into(&mut buf, Affine::IDENTITY, None),
-            BLACK.into()
+            Some(BLACK.into())
         );
+    }
+
+    #[test]
+    fn gradient_cache_key_includes_interpolation_alpha_space() {
+        let mut paints = vec![];
+        let premultiplied = Gradient {
+            kind: LinearGradientPosition {
+                start: Point::new(0.0, 0.0),
+                end: Point::new(20.0, 0.0),
+            }
+            .into(),
+            stops: ColorStops(smallvec![
+                ColorStop {
+                    offset: 0.0,
+                    color: Color::new([0.2, 0.4, 0.6, 0.5]).into(),
+                },
+                ColorStop {
+                    offset: 1.0,
+                    color: Color::new([0.8, 0.6, 0.4, 1.0]).into(),
+                },
+            ]),
+            interpolation_alpha_space: InterpolationAlphaSpace::Premultiplied,
+            ..Default::default()
+        };
+        let mut unpremultiplied = premultiplied.clone();
+        unpremultiplied.interpolation_alpha_space = InterpolationAlphaSpace::Unpremultiplied;
+
+        premultiplied.encode_into(&mut paints, Affine::IDENTITY, None);
+        unpremultiplied.encode_into(&mut paints, Affine::IDENTITY, None);
+
+        let [
+            EncodedPaint::Gradient(premultiplied),
+            EncodedPaint::Gradient(unpremultiplied),
+        ] = paints.as_slice()
+        else {
+            panic!("expected two gradient paints");
+        };
+        assert_ne!(premultiplied.cache_key, unpremultiplied.cache_key);
     }
 
     #[test]
@@ -1212,7 +1319,7 @@ mod tests {
         // Should return the color of the first stop.
         assert_eq!(
             gradient.encode_into(&mut buf, Affine::IDENTITY, None),
-            GREEN.into()
+            Some(GREEN.into())
         );
     }
 
@@ -1241,7 +1348,7 @@ mod tests {
 
         assert_eq!(
             gradient.encode_into(&mut buf, Affine::IDENTITY, None),
-            GREEN.into()
+            Some(GREEN.into())
         );
     }
 
@@ -1270,7 +1377,7 @@ mod tests {
 
         assert_eq!(
             gradient.encode_into(&mut buf, Affine::IDENTITY, None),
-            GREEN.into()
+            Some(GREEN.into())
         );
     }
 
@@ -1300,7 +1407,7 @@ mod tests {
         // Invalid gradient, so fall back to first color.
         assert_eq!(
             gradient.encode_into(&mut buf, Affine::IDENTITY, None),
-            GREEN.into()
+            Some(GREEN.into())
         );
     }
 
@@ -1330,7 +1437,7 @@ mod tests {
         // Invalid gradient, so fall back to first color.
         assert_eq!(
             gradient.encode_into(&mut buf, Affine::IDENTITY, None),
-            GREEN.into()
+            Some(GREEN.into())
         );
     }
 
@@ -1361,14 +1468,14 @@ mod tests {
 
         assert_eq!(
             gradient.encode_into(&mut buf, Affine::IDENTITY, None),
-            GREEN.into()
+            Some(GREEN.into())
         );
     }
 
     #[test]
     fn image_sampler_alpha_with_tint() {
         let image = Image {
-            image: ImageSource::opaque_id_with_transparency_hint(ImageId::new(1), false),
+            image: ImageSource::external_texture(TextureId(1), TextureRegion::Full, false),
             sampler: ImageSampler {
                 alpha: 0.5,
                 ..ImageSampler::default()
@@ -1401,7 +1508,7 @@ mod tests {
     #[test]
     fn image_sampler_alpha_with_tint_is_clamped() {
         let image = Image {
-            image: ImageSource::opaque_id_with_transparency_hint(ImageId::new(1), false),
+            image: ImageSource::external_texture(TextureId(1), TextureRegion::Full, false),
             sampler: ImageSampler {
                 alpha: 2.0,
                 ..ImageSampler::default()
@@ -1426,5 +1533,99 @@ mod tests {
                 mode: TintMode::Multiply,
             })
         );
+    }
+
+    fn two_stop_gradient() -> Gradient {
+        Gradient {
+            kind: LinearGradientPosition {
+                start: Point::new(0.0, 0.0),
+                end: Point::new(20.0, 0.0),
+            }
+            .into(),
+            stops: ColorStops(smallvec![
+                ColorStop {
+                    offset: 0.0,
+                    color: DynamicColor::from_alpha_color(GREEN),
+                },
+                ColorStop {
+                    offset: 1.0,
+                    color: DynamicColor::from_alpha_color(BLUE),
+                },
+            ]),
+            ..Default::default()
+        }
+    }
+
+    fn opaque_image() -> Image {
+        Image {
+            image: ImageSource::external_texture(TextureId(1), TextureRegion::Full, false),
+            sampler: ImageSampler::default(),
+        }
+    }
+
+    #[test]
+    fn singular_paint_transform_encodes_nothing() {
+        let singular = [
+            Affine::new([0.0; 6]),
+            Affine::scale_non_uniform(0.0, 1.0),
+            Affine::translate((-0.5, -0.5)) * Affine::scale(0.0),
+            Affine::new([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]),
+        ];
+        let gradient_without_stops = Gradient {
+            kind: LinearGradientPosition {
+                start: Point::new(0.0, 0.0),
+                end: Point::new(20.0, 0.0),
+            }
+            .into(),
+            ..Default::default()
+        };
+
+        for transform in singular {
+            let mut paints = vec![];
+            assert_eq!(
+                opaque_image().encode_into(&mut paints, transform, None),
+                None,
+                "image with {transform:?}"
+            );
+            assert_eq!(
+                two_stop_gradient().encode_into(&mut paints, transform, None),
+                None,
+                "gradient with {transform:?}"
+            );
+            assert_eq!(
+                gradient_without_stops.encode_into(&mut paints, transform, None),
+                None,
+                "invalid gradient with {transform:?}"
+            );
+            assert_eq!(
+                BlurredRoundedRect {
+                    rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                    radius: 2.0,
+                    std_dev: 1.0,
+                    color: GREEN,
+                }
+                .encode_into(&mut paints, transform, false),
+                None,
+                "blurred rect with {transform:?}"
+            );
+            assert!(paints.is_empty(), "nothing should be encoded");
+        }
+    }
+
+    #[test]
+    fn tiny_but_invertible_paint_transform_encodes() {
+        let mut paints = vec![];
+        let transform = Affine::scale(1e-6);
+
+        assert!(
+            opaque_image()
+                .encode_into(&mut paints, transform, None)
+                .is_some(),
+            "a tiny scale is still invertible"
+        );
+        let EncodedPaint::Image(encoded) = &paints[0] else {
+            panic!("expected an image paint");
+        };
+        assert!(encoded.transform.is_finite(), "inverse must be finite");
     }
 }

@@ -1,6 +1,20 @@
-use crate::GpuStrip;
+// Copyright 2026 the Vello Authors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Browser WebGPU can stall on large queue uploads or mapped-at-creation staging buffers.
+//! Keep the upstream arena on all platforms, but fill it with bounded writes on the Web.
+//! If the full schedule is too large, each pass must own a distinct buffer since the
+//! render encoder isn't submitted until after the final pass.
+
+use crate::render::wgpu::resources::StripBufferArena;
+use crate::render::wgpu::{BOUNDED_UPLOADS, Diagnostic};
+use crate::schedule::{Schedule, ScheduleBuffers};
+use crate::target::RootTarget;
 use crate::util::RangedSlice;
+use crate::{GpuStrip, RenderError};
+use alloc::vec::Vec;
 use core::mem::size_of;
+use wgpu::{Buffer, Device, Queue};
 
 // Bound queue.write_buffer payloads while avoiding mapped-at-creation staging
 // buffers. The limit is a conservative transfer size under investigation, not
@@ -55,6 +69,139 @@ pub(super) fn reserve_strip_pair(
         .checked_add(byte_len)
         .expect("scheduled strip upload offset overflowed");
     start..*upload_offset
+}
+
+/// How strip bytes will reach the encoder this frame.
+#[derive(Debug)]
+pub(crate) enum StripUpload {
+    /// Upstream's native staging belt writes into the arena as each pass is encoded.
+    Staged,
+    /// Strips are already uploaded in execution order; advance by the size of each pass.
+    Batched { cursor: u64, bytes: u64 },
+    /// The sum of the passes exceeds the device's maximum allocation.
+    PerPass,
+}
+
+impl StripUpload {
+    pub(crate) fn prepare(
+        device: &Device,
+        queue: &Queue,
+        arena: &mut StripBufferArena,
+        schedule: &Schedule,
+        buffers: &ScheduleBuffers,
+        target: RootTarget,
+        scratch: &mut Vec<GpuStrip>,
+        diagnostic: Diagnostic,
+    ) -> Result<Self, RenderError> {
+        let bytes = if BOUNDED_UPLOADS {
+            schedule
+                .strip_upload_size(buffers, target)
+                .unwrap_or(u64::MAX)
+        } else {
+            // The staging belt only needs upper bounds. Keep native sizing O(1)
+            // instead of walking every scheduled pass before executing it.
+            let draws = &buffers.draw_buffers;
+            (size_of_val(draws.opaque.strips()) as u64)
+                .saturating_add(size_of_val(draws.strips.as_slice()) as u64)
+        };
+        let max_bytes = device.limits().max_buffer_size;
+        if let Some(report) = diagnostic {
+            report(527, bytes.try_into().unwrap_or(u32::MAX));
+            report(
+                566,
+                (bytes / size_of::<GpuStrip>() as u64)
+                    .try_into()
+                    .unwrap_or(u32::MAX),
+            );
+        }
+        if bytes > max_bytes {
+            let bytes = schedule.largest_strip_pass_size(buffers, target);
+            if bytes > max_bytes {
+                return Err(RenderError::StripBufferTooLarge { bytes, max_bytes });
+            }
+            return Ok(Self::PerPass);
+        }
+        if let Some(report) = diagnostic {
+            report(539, bytes.try_into().unwrap_or(u32::MAX));
+        }
+        arena.begin_frame(device, bytes);
+        if let Some(report) = diagnostic {
+            report(540, bytes.try_into().unwrap_or(u32::MAX));
+        }
+        if !BOUNDED_UPLOADS {
+            return Ok(Self::Staged);
+        }
+        schedule.collect_strip_upload_data(buffers, target, scratch);
+        debug_assert_eq!(
+            size_of_val(scratch.as_slice()) as u64,
+            bytes,
+            "collected strips must match the scheduled draw passes"
+        );
+        write_strips(queue, &arena.buffer, [scratch.as_slice()], diagnostic);
+        Ok(Self::Batched { cursor: 0, bytes })
+    }
+
+    pub(crate) fn upload_pass(
+        device: &Device,
+        queue: &Queue,
+        arena: &mut StripBufferArena,
+        opaque: &[GpuStrip],
+        alpha: RangedSlice<'_, GpuStrip>,
+        diagnostic: Diagnostic,
+    ) -> core::ops::Range<u64> {
+        let bytes = (size_of_val(opaque) + alpha.len() * size_of::<GpuStrip>()) as u64;
+        *arena = StripBufferArena::for_pass(device, bytes);
+        write_strips(
+            queue,
+            &arena.buffer,
+            core::iter::once(opaque).chain(alpha.slices()),
+            diagnostic,
+        );
+        0..bytes
+    }
+}
+
+fn write_strips<'a>(
+    queue: &Queue,
+    buffer: &Buffer,
+    strips: impl IntoIterator<Item = &'a [GpuStrip]>,
+    diagnostic: Diagnostic,
+) {
+    let mut pending = 0;
+    let mut offset = 0_u64;
+    let flush = |offset: u64| {
+        if let Some(report) = diagnostic {
+            report(548, offset.try_into().unwrap_or(u32::MAX));
+            report(572, 2);
+        }
+        queue.submit([]);
+        if let Some(report) = diagnostic {
+            report(549, offset.try_into().unwrap_or(u32::MAX));
+        }
+    };
+    for slice in strips.into_iter().filter(|slice| !slice.is_empty()) {
+        let bytes = bytemuck::cast_slice(slice);
+        for range in strip_upload_ranges(bytes.len() as u64, buffer.size()) {
+            let chunk = &bytes[range.start as usize..range.end as usize];
+            if let Some(report) = diagnostic {
+                report(541, offset.try_into().unwrap_or(u32::MAX));
+                report(544, chunk.len().try_into().unwrap_or(u32::MAX));
+            }
+            queue.write_buffer(buffer, offset, chunk);
+            if let Some(report) = diagnostic {
+                report(542, offset.try_into().unwrap_or(u32::MAX));
+            }
+            offset += chunk.len() as u64;
+            pending += 1;
+            if should_submit_strip_writes(pending) {
+                flush(offset);
+                pending = 0;
+            }
+        }
+    }
+    if pending > 0 {
+        flush(offset);
+    }
 }
 
 #[cfg(test)]

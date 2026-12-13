@@ -9,6 +9,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[lib]
+test = false
+
 [dependencies]
 vello_common = { workspace = true }
 vello_cpu = { workspace = true }
@@ -25,6 +28,10 @@ extended = []
 
 [[bench]]
 name = "main"
+harness = false
+
+[[test]]
+name = "allocations"
 harness = false
 
 [lints]

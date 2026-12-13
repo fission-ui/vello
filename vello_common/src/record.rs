@@ -34,7 +34,7 @@
 
 use crate::filter::{FilterData, FilterLayerPlacement};
 use crate::geometry::{PaddingU16, RectU16, SizeU16};
-use crate::mask::Mask;
+use crate::mask::OwnedMask;
 use crate::peniko::{BlendMode, Compose, Mix};
 use crate::strip::Strip;
 use crate::util::RectExt;
@@ -107,7 +107,7 @@ pub struct LayerProps {
     /// Opacity applied when compositing the layer.
     pub opacity: f32,
     /// Optional mask applied when compositing the layer.
-    pub mask: Option<Mask>,
+    pub mask: Option<OwnedMask>,
     /// Optional clip path applied when compositing the layer.
     pub clip_path: Option<LayerClip>,
 }
@@ -180,6 +180,9 @@ pub struct CommandRecorder<D> {
     pub layers: Vec<RecordedLayer>,
     /// IDs of recorded filter layers in creation order.
     pub filter_layers: Vec<u32>,
+    /// Filter ids in dependency order. Unlike creation order, this includes
+    /// snapshots after their sources and before the parent they draw into.
+    completed_filters: Vec<u32>,
     /// Whether the root is the target of a non-default blending operation.
     pub root_is_blend_target: bool,
     /// Maximum layer depth across the whole layer graph.
@@ -206,6 +209,7 @@ impl<D> Default for CommandRecorder<D> {
             draws: Vec::new(),
             layers: Vec::new(),
             filter_layers: Vec::new(),
+            completed_filters: Vec::new(),
             root_is_blend_target: false,
             max_layer_depth: 0,
             largest_layer_size: None,
@@ -223,6 +227,8 @@ struct OpenLayer {
     /// The bounding box of the contents recorded into this layer.
     bbox: RectU16,
     parent_layer: Option<u32>,
+    /// The size of the viewport the layer's contents are recorded in.
+    viewport: SizeU16,
 }
 
 impl<D> CommandRecorder<D> {
@@ -239,6 +245,12 @@ impl<D> CommandRecorder<D> {
         !self.layer_stack.is_empty()
     }
 
+    /// Filter layer ids in rasterization order. A layer completes after all the
+    /// layers it composites, including the children sampled by a backdrop.
+    pub fn completed_filter_layers(&self) -> &[u32] {
+        &self.completed_filters
+    }
+
     /// Reset the command recorder.
     #[inline]
     pub fn reset(&mut self, width: u16, height: u16) {
@@ -248,6 +260,7 @@ impl<D> CommandRecorder<D> {
 
         self.layers.clear();
         self.filter_layers.clear();
+        self.completed_filters.clear();
         self.root_is_blend_target = false;
         self.max_layer_depth = 0;
         self.largest_layer_size = None;
@@ -292,6 +305,16 @@ impl<D> CommandRecorder<D> {
             }
         }
 
+        let parent_viewport = self
+            .layer_stack
+            .last()
+            .map_or(self.scene_size, |layer| layer.viewport);
+        let viewport = match &layer.kind {
+            RecordedLayerKind::Regular => parent_viewport,
+            RecordedLayerKind::Filter { filter_data, .. } => {
+                filter_data.source_viewport(parent_viewport)
+            }
+        };
         let id = self.push_layer_metadata(layer);
         self.push_layer_node(id);
         self.active_layer = Some(id);
@@ -300,12 +323,13 @@ impl<D> CommandRecorder<D> {
             // Will be populated as we record commands.
             bbox: RectU16::INVERTED,
             parent_layer,
+            viewport,
         });
 
         id
     }
 
-    /// Record a backdrop filter clipped to `props.clip_path`.
+    /// Record a backdrop filter clipped to `clip`.
     ///
     /// This is CSS `backdrop-filter`. The content already recorded into the active layer, its
     /// backdrop root, is filtered and composited back in place, clipped to the clip path. Only
@@ -318,19 +342,19 @@ impl<D> CommandRecorder<D> {
     /// render a filter layer's contents before the parent composites it. The snapshot is taken
     /// in the parent's coordinate space, so the layer uses no source shift; content beyond the
     /// scene edge is simply absent from the blur, as it is at a browser viewport edge.
-    pub fn record_backdrop_filter(&mut self, props: LayerProps, mut filter_data: FilterData) {
-        let Some(clip) = props.clip_path.as_ref() else {
-            log::error!("a backdrop filter needs a clip path; skipping it");
-            return;
-        };
+    pub(crate) fn record_backdrop_filter(&mut self, clip: LayerClip, mut filter_data: FilterData) {
         let clip_bbox = clip.bbox;
         if clip_bbox.is_empty() {
             return;
         }
 
         filter_data.source_padding = PaddingU16::new(0, 0, 0, 0);
-        let placement = FilterLayerPlacement::new(clip_bbox, &filter_data);
-        if placement.pixmap_bbox.is_empty() {
+        let viewport = self
+            .layer_stack
+            .last()
+            .map_or(self.scene_size, |layer| layer.viewport);
+        let placement = FilterLayerPlacement::new(clip_bbox, &filter_data, viewport);
+        if placement.pixmap_bbox().is_empty() {
             return;
         }
 
@@ -348,7 +372,7 @@ impl<D> CommandRecorder<D> {
             self.root_is_blend_target = true;
         }
 
-        let size = placement.pixmap_bbox.into();
+        let size = placement.pixmap_bbox().into();
         self.largest_layer_size = Some(
             self.largest_layer_size
                 .map_or(size, |current| current.max(size)),
@@ -361,7 +385,9 @@ impl<D> CommandRecorder<D> {
         let id = self.push_layer_metadata(RecordedLayer {
             props: LayerProps {
                 blend_mode: BlendMode::new(Mix::Normal, Compose::Copy),
-                ..props
+                clip_path: Some(clip),
+                mask: None,
+                opacity: 1.0,
             },
             nodes: snapshot,
             kind: RecordedLayerKind::Filter {
@@ -369,11 +395,12 @@ impl<D> CommandRecorder<D> {
                 placement,
             },
             depth,
-            bbox: placement.pixmap_bbox,
+            bbox: placement.pixmap_bbox(),
         });
         self.filter_layers.push(id);
+        self.completed_filters.push(id);
         self.push_layer_node(id);
-        self.record_bbox(|| Some(placement.dest_bbox.intersect(clip_bbox)));
+        self.record_bbox(|| Some(placement.dest_bbox().intersect(clip_bbox)));
     }
 
     /// Pop the currently active layer.
@@ -410,10 +437,11 @@ impl<D> CommandRecorder<D> {
                     filter_data: filter_plan,
                     placement,
                 } => {
-                    *placement = FilterLayerPlacement::new(layer.bbox, filter_plan);
-                    recorded_layer.bbox = placement.pixmap_bbox;
+                    self.completed_filters.push(id);
+                    *placement = FilterLayerPlacement::new(layer.bbox, filter_plan, layer.viewport);
+                    recorded_layer.bbox = placement.pixmap_bbox();
 
-                    let filter_size = placement.pixmap_bbox.into();
+                    let filter_size = placement.pixmap_bbox().into();
                     self.largest_layer_size = Some(
                         self.largest_layer_size
                             .map_or(filter_size, |current| current.max(filter_size)),
@@ -423,7 +451,12 @@ impl<D> CommandRecorder<D> {
                             .map_or(filter_size, |current| current.max(filter_size)),
                     );
 
-                    (PoppedLayer::Filter, placement.dest_bbox)
+                    let mut dest_bbox = placement.dest_bbox();
+                    if let Some(clip_path) = &recorded_layer.props.clip_path {
+                        dest_bbox = dest_bbox.intersect(clip_path.bbox);
+                    }
+
+                    (PoppedLayer::Filter, dest_bbox)
                 }
             }
         };
@@ -477,7 +510,7 @@ impl<D> CommandRecorder<D> {
             return;
         };
 
-        let Some(bbox) = bbox().and_then(|b| if b.is_empty() { None } else { Some(b) }) else {
+        let Some(bbox) = bbox().filter(|b| !b.is_empty()) else {
             return;
         };
 
@@ -638,11 +671,12 @@ mod tests {
         let placement = FilterLayerPlacement::new(
             RectU16::new(8, 8, 16, 20),
             &filter_data(PaddingU16::new(2, 4, 6, 8), PaddingU16::ZERO),
+            SizeU16::new(1024),
         );
 
         // Since we are tile-aligned, values are expanded to a multiple of tile-size.
-        assert_eq!(placement.pixmap_bbox, RectU16::new(4, 4, 24, 28));
-        assert_eq!(placement.dest_bbox, RectU16::new(4, 4, 24, 28));
+        assert_eq!(placement.pixmap_bbox(), RectU16::new(4, 4, 24, 28));
+        assert_eq!(placement.dest_bbox(), RectU16::new(4, 4, 24, 28));
         assert_eq!(placement.src_origin(), (0, 0));
     }
 
@@ -650,17 +684,39 @@ mod tests {
     fn filter_placement_with_source_shift() {
         let placement = FilterLayerPlacement::new(
             RectU16::new(8, 12, 20, 24),
-            &filter_data(PaddingU16::new(6, 2, 4, 6), PaddingU16::new(10, 16, 0, 0)),
+            &filter_data(PaddingU16::new(6, 2, 4, 6), PaddingU16::new(12, 16, 0, 0)),
+            SizeU16::new(1024),
         );
 
         // Bbox expanded with padding is [8 - 6, 12 - 2, 20 + 4, 24 + 6]
         // = [2, 10, 24, 30], snappding this gives us [0, 8, 24, 32].
-        assert_eq!(placement.pixmap_bbox, RectU16::new(0, 8, 24, 32));
-        // Account for source origin using saturing sub of 10 horizontally and
+        assert_eq!(placement.pixmap_bbox(), RectU16::new(0, 8, 24, 32));
+        // Account for source origin using saturating sub of 12 horizontally and
         // 16 vertically.
-        assert_eq!(placement.dest_bbox, RectU16::new(0, 0, 14, 16));
-        // Source origin is now 10 - 0 = 10 and 16 - 8 = 8.
-        assert_eq!(placement.src_origin(), (10, 8));
+        assert_eq!(placement.dest_bbox(), RectU16::new(0, 0, 12, 16));
+        // Source origin is now 12 - 0 = 12 and 16 - 8 = 8.
+        assert_eq!(placement.src_origin(), (12, 8));
+    }
+
+    #[test]
+    fn filter_placement_clips_to_viewport() {
+        let placement = FilterLayerPlacement::new(
+            RectU16::new(8, 8, 16, 20),
+            &filter_data(PaddingU16::new(20, 20, 20, 20), PaddingU16::ZERO),
+            SizeU16::from_wh(30, 26),
+        );
+
+        assert_eq!(placement.pixmap_bbox(), RectU16::new(0, 0, 32, 28));
+    }
+
+    #[test]
+    #[should_panic(expected = "filter source shift must be tile-aligned")]
+    fn filter_placement_rejects_unaligned_source_shift() {
+        FilterLayerPlacement::new(
+            RectU16::new(8, 12, 20, 24),
+            &filter_data(PaddingU16::new(6, 2, 4, 6), PaddingU16::new(10, 16, 0, 0)),
+            SizeU16::new(1024),
+        );
     }
 
     #[test]
@@ -710,8 +766,76 @@ mod tests {
         assert_eq!(recorder.largest_layer_size, Some(SizeU16::from_wh(64, 4)));
         assert_eq!(
             recorder.largest_filter_layer_size,
-            Some(SizeU16::from_wh(64, 4))
+            Some(SizeU16::from_wh(12, 4))
         );
+    }
+
+    #[test]
+    fn filter_completion_orders_backdrops_after_their_sources_and_before_their_parents() {
+        let mut recorder = CommandRecorder::<TestDraw>::new(64, 16);
+        let filter = || filter_data(PaddingU16::ZERO, PaddingU16::ZERO);
+        recorder.push_layer(layer_props(), Some(filter()));
+        recorder.push_layer(layer_props(), Some(filter()));
+        recorder.push_draw(TestDraw, &[]);
+        recorder.pop_layer();
+        recorder.record_backdrop_filter(
+            LayerClip {
+                strip_range: 0..1,
+                thread_idx: 0,
+                bbox: RectU16::new(0, 0, 32, 4),
+            },
+            filter(),
+        );
+        recorder.pop_layer();
+
+        assert_eq!(recorder.filter_layers, [0, 1, 2]);
+        assert_eq!(recorder.completed_filter_layers(), [1, 2, 0]);
+        recorder.reset(64, 16);
+        assert!(recorder.completed_filter_layers().is_empty());
+    }
+
+    #[test]
+    fn nested_filter_layer_viewport_includes_source_padding() {
+        let mut recorder = CommandRecorder::<TestDraw>::new(16, 16);
+
+        recorder.push_layer(
+            layer_props(),
+            Some(filter_data(PaddingU16::ZERO, PaddingU16::new(0, 0, 16, 0))),
+        );
+        recorder.push_layer(layer_props(), None);
+        recorder.push_layer(
+            layer_props(),
+            Some(filter_data(PaddingU16::ZERO, PaddingU16::new(0, 0, 8, 0))),
+        );
+        recorder.push_draw(TestDraw, &[]);
+        recorder.pop_layer();
+        recorder.pop_layer();
+        recorder.pop_layer();
+
+        assert_eq!(recorder.layers[2].bbox, RectU16::new(0, 0, 40, 4));
+        assert_eq!(recorder.layers[0].bbox, RectU16::new(0, 0, 32, 4));
+    }
+
+    #[test]
+    fn clipped_filter_layer_bounds_in_parent_are_clipped() {
+        let mut recorder = CommandRecorder::<TestDraw>::new(16, 16);
+        let mut props = layer_props();
+        props.clip_path = Some(LayerClip {
+            strip_range: 0..0,
+            thread_idx: 0,
+            bbox: RectU16::new(0, 0, 8, 4),
+        });
+
+        recorder.push_layer(layer_props(), None);
+        recorder.push_layer(
+            props,
+            Some(filter_data(PaddingU16::new(0, 0, 8, 0), PaddingU16::ZERO)),
+        );
+        recorder.push_draw(TestDraw, &[]);
+        recorder.pop_layer();
+        recorder.pop_layer();
+
+        assert_eq!(recorder.layers[0].bbox, RectU16::new(0, 0, 8, 4));
     }
 
     #[test]

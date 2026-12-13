@@ -12,6 +12,111 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 
 This release has an [MSRV][] of 1.89.
 
+### Added
+
+- `Resources::with_memory_settings`, `MemorySettings` and re-exports of `AtlasConfig` and `AllocationStrategy`, which set the page size and page count of the glyph atlas, matching `MemorySettings::glyph_atlas_config` in Vello GPU. Previously, each page was always 4096×4096. ([#2138][] by [@grebmeg][])
+- Masks that cover only part of the target, placed with `MaskRef::with_offset`. Nothing of the masked content is painted outside of the mask. ([#2068][] by [@yhay81][])
+
+### Changed
+
+- Non-isolated clips (`push_clip`) now constrain the visible area instead of each drawn path. Filters near the edge of a clip take the content outside it into account, and filters and destructive blend modes no longer affect pixels outside it. ([#2113][] by [@LaurenzV][])
+- Breaking change: `pop_clip` panics for a clip pushed outside the current layer, and `pop_layer` panics while clips pushed inside the layer are still active. ([#2113][] by [@LaurenzV][])
+- Breaking change: `RenderContext` no longer keeps drawing state. `fill` takes a `FillDraw` and replaces `fill_path` and `fill_rect`, and `stroke` takes a `StrokeDraw` and replaces `stroke_path` and `stroke_rect`. Both hold the shape, the paint as a `PaintRef`, the transform and an optional mask. `glyph_run` takes the paint as a `PaintRef`, the transform and an optional mask. `push_clip` takes a `Clip` and a transform and replaces `push_clip_path` and `push_clip_rect`. Layers are pushed with `push_layer` and a `Layer`, and the state setters and getters, `set_filter_effect`, the `push_*_layer` shortcuts and `save_current_state`, `take_current_state` and `restore_state` have been removed. ([#2121][] by [@LaurenzV][])
+- Breaking change: `RenderContext` no longer implements `glifo::DrawSink` and `glifo::GlyphRenderer`. Use `RenderContext::glyph_run` to draw glyphs. ([#2121][] by [@LaurenzV][])
+- Breaking change: Anti-aliasing is disabled per draw or clip with `aliasing_threshold` on `FillDraw`, `StrokeDraw` and `Clip` instead of `set_aliasing_threshold`. Glyphs and blurred rounded rectangles are always anti-aliased. ([#2121][] by [@LaurenzV][])
+- Breaking change: `RenderContext::fill_blurred_rounded_rect` takes a `BlurredRoundedRectDraw`, which holds the `BlurredRoundedRect` with its color, and replaces `RenderContext::fill_blurred_rounded_rect_in`. Set its path to fill a path with the blurred rounded rectangle. No paint transform is applied to it. ([#2121][] by [@LaurenzV][])
+- Breaking change: The stroke is passed in a `StrokeDraw` instead of being set with `set_stroke`. `Stroke::default()` uses round joins and caps, while the previous default stroke used bevel joins and butt caps. ([#2121][] by [@LaurenzV][])
+- A draw mask smaller than the target now hides what lies outside of it instead of painting it unmasked, and a layer mask of another size is no longer ignored. ([#2068][] by [@yhay81][])
+
+### Fixed
+
+- Drop shadows no longer fade out at the edge of the viewport they point towards. ([#2150][] by [@LaurenzV][])
+- Masks inside filter layers are no longer sampled in the coordinates of the filter layer, which misplaced them. ([#2004][] by [@Haven-King][])
+- Blurred rounded rectangles are blurred with a standard deviation of `std_dev` instead of `std_dev / √2`, and are painted up to `3 * std_dev` beyond the rectangle. A negative or NaN `std_dev` is treated as zero. ([#2062][] by [@YevheniiKotyrlo][])
+
+## [0.5.0][] - 2026-12-07
+
+This release has an [MSRV][] of 1.89.
+
+### Added
+
+- `RenderContext::reset_with`, which resets a render context to a new size and can free the memory it grew in the same step, configured by `ResetOptions`. ([#2083][] by [@LaurenzV][])
+- Linear filter chains. ([#2091][] by [@LaurenzV][])
+- `Resources::with_hint_cache_config` and a re-export of `HintCacheConfig`, which set how many glyph hinting instances the resources cache. ([#2102][] by [@grebmeg][])
+
+### Changed
+
+- Breaking change: `RenderContext::reset_and_resize` and `RenderContext::reset_and_shrink` have been removed in favor of `RenderContext::reset_with`. ([#2083][] by [@LaurenzV][])
+- Rendering with `TargetInit::SrcOver` skips strip rows that contain no draws, so updating a few glyphs no longer rewrites the whole atlas page. ([#2105][] by [@grebmeg][])
+- Drawing blurred rounded rectangles is faster. ([#1724][] by [@LaurenzV][])
+
+## [0.4.0][] - 2026-11-11
+
+This release has an [MSRV][] of 1.89.
+
+### Added
+
+- Anisotropic Gaussian blur: `FilterPrimitive::GaussianBlur` with a different standard deviation per axis, including blurs along one axis only. ([#1997][] by [@theashraf][])
+- `RenderContext::reset_and_shrink` resets a render context and frees the memory it grew. ([#2078][] by [@LaurenzV][])
+- `RenderContext::fill_blurred_rounded_rect_in` for painting a blurred rounded rectangle inside an arbitrary path, with an `invert` parameter for painting the inverse (`1 - alpha`) of the blur coverage, enabling inset box shadows. ([#1718][] by [@nicoburns][])
+
+### Changed
+
+- Breaking change: `RasterizerSettings::offset` is now an `(i32, i32)`, so scenes can also be rendered at negative offsets. The offset only applies to the scene; `TargetInit` still applies to the whole pixmap. ([#2028][] by [@LaurenzV][])
+- Breaking change: The `invert` parameter of `RenderContext::fill_blurred_rounded_rect` has been removed. Use `RenderContext::fill_blurred_rounded_rect_in` with `invert` set to `true` instead. ([#1718][] by [@nicoburns][])
+- Breaking change: `ImageSource::OpaqueId`, `ImageSource::opaque_id`, and `ImageSource::opaque_id_with_transparency_hint` have been replaced by the hidden `ImageSource::Atlas`, which is only used internally for glyph caching. Use `ImageSource::Pixmap` instead. ([#2061][] by [@LaurenzV][])
+- Breaking change: Updated to `fearless_simd` 1.0, which is used for `Level`. ([#1987][] by [@LaurenzV][])
+- Radial gradients are cheaper to render. ([#2003][] by [@LaurenzV][])
+- The multi-threaded renderer no longer busy-waits while flushing, which reduces CPU usage. ([#2073][] by [@LaurenzV][])
+
+### Removed
+
+- Breaking change: The image registry (`Resources::register_image`, `Resources::destroy_image`, `Resources::resolve_image`, and `Resources::clear_images`), and the `ImageId` re-export. Use `ImageSource::Pixmap` instead. ([#2061][] by [@LaurenzV][])
+
+### Fixed
+
+- `RenderContext::reset` now clears the filter effect set with `set_filter_effect`. ([#2075][] by [@LaurenzV][])
+- `Color` and `Luminosity` blending rendering some gray colors as black, caused by a division by zero in `clip_color`. ([#2000][] by [@zlstringham][])
+- Masked source-over drawing in the `u8` pipeline no longer makes opaque destinations slightly transparent. ([#2032][] by [@LaurenzV][])
+
+## [0.3.0][] - 2026-10-02
+
+This release has an [MSRV][] of 1.89.
+
+### Added
+
+- `RenderContext::push_clip_rect` for non-isolated rectangular clipping. ([#1916][] by [@LaurenzV][])
+- Support for `ImageSampler::alpha`. ([#1880][] by [@LaurenzV][])
+
+### Changed
+
+- Breaking change: Replaced `CompositeMode` with `TargetInit`, adding configurable target clears. ([#1866][] by [@LaurenzV][])
+- Breaking change: Renamed `RenderContext::pop_clip_path` to `pop_clip`. ([#1942][] by [@LaurenzV][])
+- Breaking change: `GlyphRunBuilder::fill_glyphs` and `stroke_glyphs` now return `Result<(), glifo::GlyphRenderError>`. ([#1944][] by [@LaurenzV][])
+- Breaking change: Updated `fearless_simd` to v0.7.0. ([#1853][] by [@LaurenzV][])
+- Breaking change: Reorganized shared type re-exports and removed the crate-root `Paint` re-export. ([#1881][] by [@LaurenzV][])
+- Root-level blend operations are now isolated from the target background. ([#1865][] by [@LaurenzV][])
+- Bitmap glyphs now consistently use bilinear sampling (`ImageQuality::Medium`) instead of switching to bicubic sampling when downscaled. ([#1970][] by [@LaurenzV][])
+
+### Fixed
+
+- Image-sampling errors near texel boundaries with `Repeat`, `Reflect`, and bilinear/bicubic filtering. ([#1946][], [#1950][] by [@LaurenzV][])
+- Scene contents being cut off when compositing over a background in the u8 pipeline. ([#1933][] by [@LaurenzV][])
+- Layer opacity is now clamped to the range 0 to 1. ([#1856][] by [@LaurenzV][])
+- Rendering on big-endian targets. ([#1845][] by [@LaurenzV][])
+- Gradient cache collisions between premultiplied and unpremultiplied alpha interpolation. ([#1932][] by [@LaurenzV][])
+- Draws with non-invertible paint transforms are now skipped. ([#1949][] by [@grebmeg][])
+- Resetting a render context now also resets the aliasing threshold. ([#1945][] by [@LaurenzV][])
+- Incorrect placement of non-Apple `sbix` glyphs caused by the Apple Color Emoji workaround. ([#1936][] by [@LaurenzV][])
+- Incorrect `sbix` glyph placement caused by sign errors in bearing offsets. ([#1939][] by [@LaurenzV][])
+
+### Optimized
+
+- Rectangle rendering. ([#1962][] by [@nicoburns][])
+- Rectangle rendering in multi-threaded contexts. ([#1924][] by [@LaurenzV][])
+- Rectangle rendering under rectangular clips. ([#1926][] by [@LaurenzV][])
+- Transparency hints for rendered pixmaps. ([#1867][] by [@LaurenzV][])
+
 ## [0.2.0][] - 2026-08-07
 
 This release has an [MSRV][] of 1.88.
@@ -211,17 +316,22 @@ See also the [vello_common 0.0.1](../vello_common/CHANGELOG.md#001---2025-05-10)
 [@DJMcNab]: https://github.com/DJMcNab
 [@b0nes164]: https://github.com/b0nes164
 [@grebmeg]: https://github.com/grebmeg
+[@Haven-King]: https://github.com/Haven-King
 [@jrmoulton]: https://github.com/jrmoulton
 [@LaurenzV]: https://github.com/LaurenzV
 [@nicoburns]: https://github.com/nicoburns
 [@oscargus]: https://github.com/oscargus
 [@ShiroKSH]: https://github.com/ShiroKSH
 [@taj-p]: https://github.com/taj-p
+[@theashraf]: https://github.com/theashraf
 [@tomcur]: https://github.com/tomcur
 [@tronical]: https://github.com/tronical
 [@upsuper]: https://github.com/upsuper
 [@waywardmonkeys]: https://github.com/waywardmonkeys
+[@YevheniiKotyrlo]: https://github.com/YevheniiKotyrlo
 [@yezhizhen]: https://github.com/yezhizhen
+[@yhay81]: https://github.com/yhay81
+[@zlstringham]: https://github.com/zlstringham
 
 [#1159]: https://github.com/linebender/vello/pull/1159
 [#1203]: https://github.com/linebender/vello/pull/1203
@@ -267,8 +377,10 @@ See also the [vello_common 0.0.1](../vello_common/CHANGELOG.md#001---2025-05-10)
 [#1703]: https://github.com/linebender/vello/pull/1703
 [#1705]: https://github.com/linebender/vello/pull/1705
 [#1715]: https://github.com/linebender/vello/pull/1715
+[#1718]: https://github.com/linebender/vello/pull/1718
 [#1720]: https://github.com/linebender/vello/pull/1720
 [#1723]: https://github.com/linebender/vello/pull/1723
+[#1724]: https://github.com/linebender/vello/pull/1724
 [#1726]: https://github.com/linebender/vello/pull/1726
 [#1732]: https://github.com/linebender/vello/pull/1732
 [#1756]: https://github.com/linebender/vello/pull/1756
@@ -276,8 +388,55 @@ See also the [vello_common 0.0.1](../vello_common/CHANGELOG.md#001---2025-05-10)
 [#1763]: https://github.com/linebender/vello/pull/1763
 [#1787]: https://github.com/linebender/vello/pull/1787
 [#1803]: https://github.com/linebender/vello/pull/1803
+[#1845]: https://github.com/linebender/vello/pull/1845
+[#1853]: https://github.com/linebender/vello/pull/1853
+[#1856]: https://github.com/linebender/vello/pull/1856
+[#1865]: https://github.com/linebender/vello/pull/1865
+[#1866]: https://github.com/linebender/vello/pull/1866
+[#1867]: https://github.com/linebender/vello/pull/1867
+[#1880]: https://github.com/linebender/vello/pull/1880
+[#1881]: https://github.com/linebender/vello/pull/1881
+[#1916]: https://github.com/linebender/vello/pull/1916
+[#1924]: https://github.com/linebender/vello/pull/1924
+[#1926]: https://github.com/linebender/vello/pull/1926
+[#1932]: https://github.com/linebender/vello/pull/1932
+[#1933]: https://github.com/linebender/vello/pull/1933
+[#1936]: https://github.com/linebender/vello/pull/1936
+[#1939]: https://github.com/linebender/vello/pull/1939
+[#1942]: https://github.com/linebender/vello/pull/1942
+[#1944]: https://github.com/linebender/vello/pull/1944
+[#1945]: https://github.com/linebender/vello/pull/1945
+[#1946]: https://github.com/linebender/vello/pull/1946
+[#1949]: https://github.com/linebender/vello/pull/1949
+[#1950]: https://github.com/linebender/vello/pull/1950
+[#1962]: https://github.com/linebender/vello/pull/1962
+[#1970]: https://github.com/linebender/vello/pull/1970
+[#1987]: https://github.com/linebender/vello/pull/1987
+[#1997]: https://github.com/linebender/vello/pull/1997
+[#2000]: https://github.com/linebender/vello/pull/2000
+[#2003]: https://github.com/linebender/vello/pull/2003
+[#2004]: https://github.com/linebender/vello/pull/2004
+[#2028]: https://github.com/linebender/vello/pull/2028
+[#2032]: https://github.com/linebender/vello/pull/2032
+[#2061]: https://github.com/linebender/vello/pull/2061
+[#2062]: https://github.com/linebender/vello/pull/2062
+[#2068]: https://github.com/linebender/vello/pull/2068
+[#2073]: https://github.com/linebender/vello/pull/2073
+[#2075]: https://github.com/linebender/vello/pull/2075
+[#2078]: https://github.com/linebender/vello/pull/2078
+[#2083]: https://github.com/linebender/vello/pull/2083
+[#2091]: https://github.com/linebender/vello/pull/2091
+[#2102]: https://github.com/linebender/vello/pull/2102
+[#2105]: https://github.com/linebender/vello/pull/2105
+[#2113]: https://github.com/linebender/vello/pull/2113
+[#2121]: https://github.com/linebender/vello/pull/2121
+[#2138]: https://github.com/linebender/vello/pull/2138
+[#2150]: https://github.com/linebender/vello/pull/2150
 
-[Unreleased]: https://github.com/linebender/vello/compare/sparse-strips-v0.2.0...HEAD
+[Unreleased]: https://github.com/linebender/vello/compare/sparse-strips-v0.5.0...HEAD
+[0.5.0]: https://github.com/linebender/vello/compare/sparse-strips-v0.4.0...sparse-strips-v0.5.0
+[0.4.0]: https://github.com/linebender/vello/compare/sparse-strips-v0.3.0...sparse-strips-v0.4.0
+[0.3.0]: https://github.com/linebender/vello/compare/sparse-strips-v0.2.0...sparse-strips-v0.3.0
 [0.2.0]: https://github.com/linebender/vello/compare/sparse-strips-v0.1.0...sparse-strips-v0.2.0
 [0.1.0]: https://github.com/linebender/vello/compare/sparse-strips-v0.0.9...sparse-strips-v0.1.0
 [0.0.9]: https://github.com/linebender/vello/compare/sparse-strips-v0.0.8...sparse-strips-v0.0.9

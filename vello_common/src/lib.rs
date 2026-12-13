@@ -4,16 +4,12 @@
 // After you edit the crate's doc comment, run this command, then check README.md for any missing links
 // cargo rdme --workspace-project=vello_common
 
-//! This crate includes common geometry representations, tiling logic, and other fundamental components used by both [Vello CPU][vello_cpu] and Vello GPU.
+//! This crate includes common geometry representations, tiling logic, and other fundamental components used by both [Vello CPU][vello_cpu] and [Vello GPU][vello_gpu].
 //!
 //! # Usage
 //!
 //! This crate should not be used on its own, and you should instead use one of the renderers which use it.
-//! At the moment, only [Vello CPU][vello_cpu] is published, and you probably want to use that.
-//!
-//! We also develop [Vello](https://crates.io/crates/vello), which makes use of the GPU for 2D rendering and has higher performance than Vello CPU.
-//! Vello CPU is being developed as part of work to address shortcomings in Vello.
-//! Vello does not use this crate.
+//! Choose [Vello CPU][vello_cpu] for CPU-only rendering or [Vello GPU][vello_gpu] for GPU rasterization with CPU-side preprocessing. The compute-centric [`vello`](https://crates.io/crates/vello) renderer is a separate architecture and does not use this crate.
 //!
 //! # Features
 //!
@@ -35,6 +31,7 @@
 //! This crate acts as a foundation for `vello_cpu` and `vello_gpu`, providing essential components to minimize duplication.
 //!
 //! [vello_cpu]: https://crates.io/crates/vello_cpu
+//! [vello_gpu]: https://crates.io/crates/vello_gpu
 #![cfg_attr(feature = "libm", doc = "[libm]: libm")]
 #![cfg_attr(not(feature = "libm"), doc = "[libm]: https://crates.io/crates/libm")]
 // LINEBENDER LINT SET - lib.rs - v3
@@ -65,6 +62,7 @@ extern crate std;
 
 pub mod blurred_rounded_rect;
 pub mod clip;
+pub mod draw;
 pub mod encode;
 pub mod filter;
 pub mod filter_effects;
@@ -85,13 +83,12 @@ pub mod pixmap;
 pub mod probe;
 pub mod record;
 pub mod rect;
-pub mod render_state;
+pub mod reset;
 pub mod simd;
 pub mod strip;
 pub mod strip_generator;
 pub mod target;
 pub mod tile;
-pub mod transforms;
 pub mod util;
 pub mod viewport;
 
@@ -99,19 +96,26 @@ pub use fearless_simd;
 pub use peniko;
 pub use peniko::color;
 pub use peniko::kurbo;
+pub use reset::ResetOptions;
 pub use target::TargetInit;
 
-/// Public API types re-exported by Vello CPU and Vello Hybrid.
+/// Public API types re-exported by Vello CPU and Vello GPU.
 #[doc(hidden)]
 pub mod reexports {
     mod shared {
+        pub use crate::blurred_rounded_rect::BlurredRoundedRect;
+        pub use crate::draw::{
+            BlurredRoundedRectDraw, Clip, DrawShape, FillDraw, Layer, MaskRef, StrokeDraw,
+        };
         pub use crate::filter_effects;
         pub use crate::geometry;
         pub use crate::mask::Mask;
-        pub use crate::paint::{Image, ImageId, ImageSource, PaintType, Tint, TintMode};
+        pub use crate::paint::{
+            Brush, BrushRef, Image, ImageBrush, ImageBrushRef, ImageSource, Paint, PaintRef,
+            TextureRegion, Tint, TintMode,
+        };
         pub use crate::pixmap::{PixelMetadata, Pixels, Pixmap};
-        pub use crate::render_state::RenderState;
-        pub use crate::transforms::Transforms;
+        pub use crate::reset::ResetOptions;
         pub use crate::{color, kurbo, peniko};
         pub use fearless_simd::Level;
     }
@@ -122,17 +126,16 @@ pub mod reexports {
         pub use crate::pixmap::PixmapMut;
     }
 
-    /// Public API types specific to Vello Hybrid.
-    pub mod hybrid {
+    /// Public API types specific to Vello GPU.
+    pub mod gpu {
         pub use super::shared::*;
         pub use crate::TextureId;
         pub use crate::geometry::{RectU16, SizeU16};
-        pub use crate::multi_atlas::{
-            AllocationStrategy, AtlasConfig, AtlasError, AtlasId, AtlasLayerDiagnostics,
-            AtlasSpaceDiagnostics,
-        };
+        pub use crate::multi_atlas::{AllocationStrategy, AtlasConfig};
         #[cfg(feature = "probe")]
-        pub use crate::probe::{PROBE_ELEMENTS, Probe, ProbeFeature, ProbeResult, ProbeStatistics};
+        pub use crate::probe::{
+            ALL_PROBE_ELEMENTS, CellStatistics, Probe, ProbeFeature, ProbeResult,
+        };
     }
 }
 

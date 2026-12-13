@@ -20,41 +20,11 @@ mod test;
 const DEFAULT_CPU_U8_TOLERANCE: u8 = 2;
 const DEFAULT_SIMD_TOLERANCE: u8 = 1;
 const DEFAULT_CPU_F32_TOLERANCE: u8 = 0;
-const DEFAULT_HYBRID_TOLERANCE: u8 = 1;
+const DEFAULT_GPU_TOLERANCE: u8 = 1;
 
 use crate::bench::vello_bench_inner;
 use crate::test::vello_test_inner;
 use proc_macro::TokenStream;
-use std::fmt::Display;
-use std::str::FromStr;
-use syn::parse::{Parse, ParseStream};
-use syn::punctuated::Punctuated;
-use syn::{Expr, Ident, Token};
-
-#[derive(Debug)]
-enum Attribute {
-    /// A key-value-like argument.
-    KeyValue { key: Ident, expr: Expr },
-    /// A flag-like argument.
-    Flag(Ident),
-}
-
-impl Parse for Attribute {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let key = input.parse()?;
-
-        let is_flag = !input.peek(Token![=]);
-
-        if is_flag {
-            Ok(Self::Flag(key))
-        } else {
-            // Skip equality token.
-            let _: Token![=] = input.parse()?;
-            let expr = input.parse()?;
-            Ok(Self::KeyValue { key, expr })
-        }
-    }
-}
 
 /// Create a new Vello snapshot test.
 /// See [`test::Arguments`] for documentation of the arguments, which are comma-separated.
@@ -63,6 +33,7 @@ impl Parse for Attribute {
 /// ## Example
 /// ```ignore
 /// use vello_dev_macros::vello_test;
+/// use vello_common::draw::FillDraw;
 /// use vello_common::kurbo::Rect;
 /// use vello_common::color::palette::css::REBECCA_PURPLE;
 ///
@@ -70,8 +41,7 @@ impl Parse for Attribute {
 /// fn rectangle_above_viewport(ctx: &mut impl Renderer) {
 ///     let rect = Rect::new(2.0, -5.0, 8.0, 8.0);
 ///
-///     ctx.set_paint(REBECCA_PURPLE.with_alpha(0.5));
-///     ctx.fill_rect(&rect);
+///     ctx.fill(FillDraw::new(rect, REBECCA_PURPLE.with_alpha(0.5)));
 /// }
 /// ```
 #[proc_macro_attribute]
@@ -87,7 +57,7 @@ pub fn vello_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```ignore
 /// #[vello_bench]
 /// pub fn transparent_short<F: FineType>(b: &mut Bencher<'_>, fine: &mut Fine<F>) {
-///     let paint = Paint::Solid(PremulColor::from_alpha_color(ROYAL_BLUE.with_alpha(0.3)));
+///     let paint = PaintHandle::Solid(PremulColor::from_alpha_color(ROYAL_BLUE.with_alpha(0.3)));
 ///     let width = 32;
 ///
 ///     fill_single(&paint, &[], width, b, default_blend(), fine);
@@ -96,45 +66,4 @@ pub fn vello_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn vello_bench(attr: TokenStream, item: TokenStream) -> TokenStream {
     vello_bench_inner(attr, item)
-}
-
-#[derive(Debug)]
-struct AttributeInput {
-    args: Punctuated<Attribute, Token![,]>,
-}
-
-impl Parse for AttributeInput {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        Ok(Self {
-            args: input.parse_terminated(Attribute::parse, Token![,])?,
-        })
-    }
-}
-
-fn parse_int_lit<N>(expr: &Expr, name: &str) -> N
-where
-    N: FromStr,
-    N::Err: Display,
-{
-    if let Expr::Lit(syn::ExprLit {
-        lit: syn::Lit::Int(lit_int),
-        ..
-    }) = expr
-    {
-        lit_int.base10_parse::<N>().unwrap()
-    } else {
-        panic!("invalid expression supplied to `{name}`")
-    }
-}
-
-fn parse_string_lit(expr: &Expr, name: &str) -> String {
-    if let Expr::Lit(syn::ExprLit {
-        lit: syn::Lit::Str(lit_str),
-        ..
-    }) = expr
-    {
-        lit_str.value()
-    } else {
-        panic!("invalid expression supplied to `{name}`")
-    }
 }

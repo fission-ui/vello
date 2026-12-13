@@ -12,6 +12,71 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 
 This release has an [MSRV][] of 1.89.
 
+### Added
+
+- `BitmapGlyphProvider`, set with `GlyphRunBuilder::bitmap_provider`, which supplies the decoded images of PNG bitmap glyphs. Hosts can use it to draw such glyphs without the `png` feature, for example with a platform image decoder, or to reuse images they have already decoded. Glifo asks it before decoding a PNG itself, and it can answer with `BitmapGlyphImage::Pending` to have the glyph drawn again once the image is ready.
+
+### Changed
+
+- Breaking change: `GlyphSkipReason` is now `#[non_exhaustive]`, and has a `BitmapPending` variant for PNG bitmap glyphs whose image the `BitmapGlyphProvider` is still preparing.
+- Breaking change: `GlyphRunBuilder::stroke_glyphs`, `GlyphRunBackend::stroke_glyphs` and `GlyphRunRenderer::stroke_glyphs` take the stroke to use. `GlyphRunRenderer::stroke_adjustment` has been removed, since `stroke_glyphs` now applies it itself. ([#2121][] by [@LaurenzV][])
+- Breaking change: `DrawSink` and `GlyphRenderer` no longer keep drawing state. `DrawSink::fill` takes a `FillDraw` and replaces `set_transform`, `set_paint`, `set_paint_transform`, `fill_path` and `fill_rect`. `push_clip_layer` and `push_clip` take a `Clip` and a transform, `push_clip` replaces `push_clip_path` and `push_clip_rect`, and `pop_clip_path` has been renamed to `pop_clip`. `GlyphRenderer::stroke` takes a `StrokeDraw` and replaces `stroke_path`, and the state methods of `GlyphRenderer` have been removed. ([#2121][] by [@LaurenzV][])
+- Breaking change: `GlyphRunBuilder::new` takes the paint of the run as a `PaintRef` instead of its paint transform. `AtlasPaint` has been removed, `AtlasCommand` records the paint and transform of each command, and `AtlasCommand::PopClipPath` has been renamed to `PopClip`. ([#2121][] by [@LaurenzV][])
+
+### Fixed
+
+- PNG bitmap glyphs being decoded on every draw, even when they were already in the glyph atlas.
+- Skip-ink decorations ignoring each glyph's `y` position, so they cut gaps for glyphs raised above the line and drew through glyphs lowered into it.
+
+## [0.6.0][] - 2026-12-07
+
+This release has an [MSRV][] of 1.89.
+
+### Added
+
+- `HintCacheConfig`, which sets how many hinting instances a `HintCache` keeps. Set it with `HintCache::with_config` or `GlyphPrepCache::with_hint_cache_config`, and read it with `HintCache::config` or `GlyphPrepCache::hint_cache_config`. The default stays at 16; raise it when a frame draws more combinations of font, size, and variation setting, or every hinted run rebuilds its hinting data. ([#2102][] by [@grebmeg][])
+
+### Changed
+
+- Breaking change: Updated to `skrifa` 0.50, which is exposed through `ColorGlyph::skrifa_glyph`. ([#2127][] by [@LaurenzV][])
+
+### Removed
+
+- Breaking change: `GlyphCaches`, which nothing could use outside Glifo. Renderers keep a `GlyphPrepCache` and a `GlyphAtlas` themselves. ([#2102][] by [@grebmeg][])
+
+## [0.5.0][] - 2026-11-11
+
+This release has an [MSRV][] of 1.89.
+
+### Changed
+
+- Breaking change: Updated to `skrifa` 0.49, which is exposed through `ColorGlyph::skrifa_glyph`. ([#1996][] by [@nicoburns][])
+
+### Fixed
+
+- Synthetic emboldening of unhinted glyphs being scaled down to almost nothing. `FontEmbolden` amounts are now in pixels at the run's font size and scale with the run transform. ([#2049][] by [@nicoburns][])
+- COLR glyphs without a `ClipBox`, which includes all COLRv0 glyphs, coming out lighter along the edges of their bounds. ([#2050][] by [@ump45nose][])
+- Placement of `sbix` bitmap glyphs. ([#1996][] by [@nicoburns][])
+
+## [0.4.0][] - 2026-10-02
+
+This release has an [MSRV][] of 1.89.
+
+### Changed
+
+- Breaking change: Glyph filling and stroking methods now return `Result<(), GlyphRenderError>`. ([#1944][] by [@LaurenzV][])
+- Breaking change: `GlyphAtlas::replay_pending_atlas_commands` now accepts a fallible callback. ([#1890][] by [@LaurenzV][])
+- Bitmap glyphs now consistently use bilinear sampling (`ImageQuality::Medium`) instead of switching to bicubic sampling when downscaled. ([#1970][] by [@LaurenzV][])
+
+### Removed
+
+- Breaking change: `renderer::quality_for_scale`. ([#1970][] by [@LaurenzV][])
+
+### Fixed
+
+- Incorrect placement of non-Apple `sbix` glyphs caused by the Apple Color Emoji workaround. ([#1936][] by [@LaurenzV][])
+- Incorrect `sbix` glyph placement caused by sign errors in bearing offsets. ([#1939][] by [@LaurenzV][])
+
 ## [0.3.0][] - 2026-08-07
 
 This release has an [MSRV][] of 1.88.
@@ -55,6 +120,7 @@ Glifo moved to the Vello repo in [#1539][] and was prepared for release by [@con
 [@nicoburns]: https://github.com/nicoburns
 [@oscargus]: https://github.com/oscargus
 [@taj-p]: https://github.com/taj-p
+[@ump45nose]: https://github.com/ump45nose
 [@xStrom]: https://github.com/xStrom
 
 [#1539]: https://github.com/linebender/vello/pull/1539
@@ -62,8 +128,22 @@ Glifo moved to the Vello repo in [#1539][] and was prepared for release by [@con
 [#1668]: https://github.com/linebender/vello/pull/1668
 [#1672]: https://github.com/linebender/vello/pull/1672
 [#1774]: https://github.com/linebender/vello/pull/1774
+[#1890]: https://github.com/linebender/vello/pull/1890
+[#1936]: https://github.com/linebender/vello/pull/1936
+[#1939]: https://github.com/linebender/vello/pull/1939
+[#1944]: https://github.com/linebender/vello/pull/1944
+[#1970]: https://github.com/linebender/vello/pull/1970
+[#1996]: https://github.com/linebender/vello/pull/1996
+[#2049]: https://github.com/linebender/vello/pull/2049
+[#2050]: https://github.com/linebender/vello/pull/2050
+[#2102]: https://github.com/linebender/vello/pull/2102
+[#2121]: https://github.com/linebender/vello/pull/2121
+[#2127]: https://github.com/linebender/vello/pull/2127
 
-[Unreleased]: https://github.com/linebender/vello/compare/glifo-v0.3.0...HEAD
+[Unreleased]: https://github.com/linebender/vello/compare/glifo-v0.6.0...HEAD
+[0.6.0]: https://github.com/linebender/vello/compare/glifo-v0.5.0...glifo-v0.6.0
+[0.5.0]: https://github.com/linebender/vello/compare/glifo-v0.4.0...glifo-v0.5.0
+[0.4.0]: https://github.com/linebender/vello/compare/glifo-v0.3.0...glifo-v0.4.0
 [0.3.0]: https://github.com/linebender/vello/compare/glifo-v0.2.0...glifo-v0.3.0
 [0.2.0]: https://github.com/linebender/vello/compare/glifo-v0.1.1...glifo-v0.2.0
 [0.1.1]: https://github.com/linebender/vello/compare/glifo-v0.1.0...glifo-v0.1.1

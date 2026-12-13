@@ -13,12 +13,13 @@ use crate::filter::flood::Flood;
 use crate::filter::gaussian_blur::{GaussianBlur, transform_blur_params};
 use crate::filter::offset::Offset;
 use crate::filter_effects::{Filter, FilterPrimitive};
-use crate::geometry::{PaddingU16, RectU16};
+use crate::geometry::{PaddingU16, RectU16, SizeU16};
+#[cfg(not(feature = "std"))]
+use crate::kurbo::common::FloatFuncs as _;
 use crate::kurbo::{Affine, Rect, Vec2};
 use crate::math::snap_up;
 use crate::tile::Tile;
 use crate::util::RectExt;
-use smallvec::SmallVec;
 
 pub mod color_matrix;
 pub mod drop_shadow;
@@ -37,34 +38,37 @@ pub enum PreparedFilter {
     Offset(Offset),
     /// A drop shadow filter.
     DropShadow(DropShadow),
-    /// A colour matrix filter.
+    /// A colour matrix applied to unpremultiplied RGBA.
     ColorMatrix(ColorMatrix),
 }
 
 impl PreparedFilter {
-    /// Prepare every primitive of a filter, in the order they apply.
-    ///
-    /// Each primitive consumes the result of the one before it. Primitives that are not yet
-    /// implemented are logged at error level and skipped, so an unsupported effect leaves the
-    /// content unfiltered rather than aborting the frame.
-    pub fn chain(filter: &Filter, transform: &Affine) -> SmallVec<[Self; 2]> {
+    /// Prepare each primitive of the filter's linear chain.
+    pub fn chain<'a>(filter: &'a Filter, transform: &'a Affine) -> impl Iterator<Item = Self> + 'a {
+        // Note that offsets are rounded to whole device pixels per primitive, so under fractional
+        // transforms, the rounding errors of chained offsets add up instead of cancelling out.
         filter
             .graph
-            .primitives
+            .primitives()
             .iter()
-            .filter_map(|primitive| Self::prepare(primitive, transform))
-            .collect()
+            .filter_map(move |primitive| Self::from_primitive(primitive, transform))
     }
 
-    fn prepare(primitive: &FilterPrimitive, transform: &Affine) -> Option<Self> {
+    fn from_primitive(primitive: &FilterPrimitive, transform: &Affine) -> Option<Self> {
         Some(match primitive {
-            FilterPrimitive::Flood { color } => Self::Flood(Flood::new(*color)),
+            FilterPrimitive::Flood { color } => {
+                let flood = Flood::new(*color);
+                Self::Flood(flood)
+            }
             FilterPrimitive::GaussianBlur {
-                std_deviation,
+                std_deviation_x,
+                std_deviation_y,
                 edge_mode,
             } => {
-                let scaled_std_dev = transform_blur_params(*std_deviation, transform);
-                Self::GaussianBlur(GaussianBlur::new(scaled_std_dev, *edge_mode))
+                let (scaled_std_dev_x, scaled_std_dev_y) =
+                    transform_blur_params(*std_deviation_x, *std_deviation_y, transform);
+                let blur = GaussianBlur::new(scaled_std_dev_x, scaled_std_dev_y, *edge_mode);
+                Self::GaussianBlur(blur)
             }
             FilterPrimitive::DropShadow {
                 dx,
@@ -75,13 +79,10 @@ impl PreparedFilter {
             } => {
                 let (scaled_dx, scaled_dy, scaled_std_dev) =
                     transform_shadow_params(*dx, *dy, *std_deviation, transform);
-                Self::DropShadow(DropShadow::new(
-                    scaled_dx,
-                    scaled_dy,
-                    scaled_std_dev,
-                    *edge_mode,
-                    *color,
-                ))
+                let drop_shadow =
+                    DropShadow::new(scaled_dx, scaled_dy, scaled_std_dev, *edge_mode, *color);
+
+                Self::DropShadow(drop_shadow)
             }
             FilterPrimitive::DropShadowOnly {
                 dx,
@@ -92,19 +93,22 @@ impl PreparedFilter {
             } => {
                 let (scaled_dx, scaled_dy, scaled_std_dev) =
                     transform_shadow_params(*dx, *dy, *std_deviation, transform);
-                Self::DropShadow(DropShadow::new_shadow_only(
+                let drop_shadow = DropShadow::new_shadow_only(
                     scaled_dx,
                     scaled_dy,
                     scaled_std_dev,
                     *edge_mode,
                     *color,
-                ))
+                );
+
+                Self::DropShadow(drop_shadow)
             }
             FilterPrimitive::Offset { dx, dy } => {
                 let (scaled_dx, scaled_dy) = transform_offset_params(*dx, *dy, transform);
-                Self::Offset(Offset::new(scaled_dx, scaled_dy))
+                let offset = Offset::new(scaled_dx, scaled_dy);
+
+                Self::Offset(offset)
             }
-            // Colour matrices act per pixel, so the transform does not affect them.
             FilterPrimitive::ColorMatrix { matrix } => Self::ColorMatrix(ColorMatrix::new(*matrix)),
             other => {
                 log::error!("filter primitive {other:?} is not implemented; skipping it");
@@ -125,19 +129,19 @@ pub struct FilterLayerPlacement {
     /// bbox will be (160, 160) to (340, 340).
     ///
     /// See the comments in `FilterLayerPlacement::new` for more information.
-    pub pixmap_bbox: RectU16,
+    pixmap_bbox: RectU16,
     /// Rectangle in the parent layer's coordinate space the filtered pixmap is composited into.
     ///
     /// See the comments in `FilterLayerPlacement::new` for more information.
-    pub dest_bbox: RectU16,
+    dest_bbox: RectU16,
     /// Source x offset used when sampling from the filter pixmap.
     ///
     /// See the comments in `FilterLayerPlacement::new` for more information.
-    pub src_x: u16,
+    src_x: u16,
     /// Source y offset used when sampling from the filter pixmap.
     ///
     /// See the comments in `FilterLayerPlacement::new` for more information.
-    pub src_y: u16,
+    src_y: u16,
 }
 
 impl FilterLayerPlacement {
@@ -148,7 +152,7 @@ impl FilterLayerPlacement {
         src_y: 0,
     };
 
-    pub(crate) fn new(bbox: RectU16, filter_plan: &FilterData) -> Self {
+    pub(crate) fn new(bbox: RectU16, filter_plan: &FilterData, viewport: SizeU16) -> Self {
         if bbox.is_empty() {
             return Self::EMPTY;
         }
@@ -163,6 +167,7 @@ impl FilterLayerPlacement {
         // also a multiple of the tile width / tile height.
         let pixmap_bbox = bbox
             .expand(filter_plan.filter_padding)
+            .intersect(RectU16::new(0, 0, viewport.width(), viewport.height()))
             .snap_to_tile_coordinates();
 
         // Remember that in `RenderContext`, we eagerly shift everything drawn by `source_shift`
@@ -170,6 +175,10 @@ impl FilterLayerPlacement {
         // viewport area. Therefore, when compositing the filter layer back, we need to undo that
         // shift.
         let (shift_x, shift_y) = filter_plan.source_shift();
+        assert!(
+            shift_x.is_multiple_of(Tile::WIDTH) && shift_y.is_multiple_of(Tile::HEIGHT),
+            "filter source shift must be tile-aligned"
+        );
         // For example, if `shift_x` is 20 and `pixmap_bbox.x0` is 4,
         // shifting the pixmap back would place its left edge at -16. Since we
         // start compositing at x=0, we need to skip the first 16 pixels
@@ -179,6 +188,14 @@ impl FilterLayerPlacement {
         let src_y = shift_y.saturating_sub(pixmap_bbox.y0);
         let dest_bbox = pixmap_bbox.relative_to_origin((shift_x, shift_y));
 
+        assert!(
+            dest_bbox.x0.is_multiple_of(Tile::WIDTH)
+                && dest_bbox.x1.is_multiple_of(Tile::WIDTH)
+                && dest_bbox.y0.is_multiple_of(Tile::HEIGHT)
+                && dest_bbox.y1.is_multiple_of(Tile::HEIGHT),
+            "filter destination bounds must be tile-aligned"
+        );
+
         Self {
             pixmap_bbox,
             dest_bbox,
@@ -187,9 +204,31 @@ impl FilterLayerPlacement {
         }
     }
 
+    /// Return the bounds of the pixmap allocated for the filter layer.
+    ///
+    /// The bbox is guaranteed to be aligned to tile coordinates.
+    pub fn pixmap_bbox(self) -> RectU16 {
+        self.pixmap_bbox
+    }
+
+    /// Return the bounds where the filter layer is composited into its parent.
+    ///
+    /// The bbox is guaranteed to be aligned to tile coordinates.
+    pub fn dest_bbox(self) -> RectU16 {
+        self.dest_bbox
+    }
+
     /// Return the source origin of the filter layer.
+    ///
+    /// The origin is guaranteed to be aligned to tile coordinates.
     pub fn src_origin(self) -> (u16, u16) {
         (self.src_x, self.src_y)
+    }
+}
+
+impl Default for FilterLayerPlacement {
+    fn default() -> Self {
+        Self::EMPTY
     }
 }
 
@@ -252,15 +291,31 @@ impl FilterData {
     pub fn source_shift(&self) -> (u16, u16) {
         (self.source_padding.left, self.source_padding.top)
     }
+
+    /// The viewport of the filter layer's contents, given the viewport of its parent.
+    pub(crate) fn source_viewport(&self, parent: SizeU16) -> SizeU16 {
+        let padding = self.source_padding;
+        SizeU16::from_wh(
+            parent
+                .width()
+                .saturating_add(padding.left)
+                .saturating_add(padding.right),
+            parent
+                .height()
+                .saturating_add(padding.top)
+                .saturating_add(padding.bottom),
+        )
+    }
 }
 
-/// Transform an offset's dx/dy using the affine transformation's linear part.
-///
-/// # Returns
-/// A tuple of (`scaled_dx`, `scaled_dy`) in device space.
+/// Transform an offset to device space and round each component to a whole pixel.
+/// Half-pixel offsets round away from zero on both renderers.
 fn transform_offset_params(dx: f32, dy: f32, transform: &Affine) -> (f32, f32) {
     let offset = Vec2::new(dx as f64, dy as f64);
     let [a, b, c, d, _, _] = transform.as_coeffs();
     let transformed_offset = Vec2::new(a * offset.x + c * offset.y, b * offset.x + d * offset.y);
-    (transformed_offset.x as f32, transformed_offset.y as f32)
+    (
+        (transformed_offset.x as f32).round(),
+        (transformed_offset.y as f32).round(),
+    )
 }

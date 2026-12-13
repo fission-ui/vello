@@ -14,18 +14,16 @@ use crate::region::Regions;
 use core::cell::RefCell;
 use vello_common::TargetInit;
 use vello_common::color::AlphaColor;
+use vello_common::draw::Clip;
 use vello_common::encode::EncodedPaint;
 use vello_common::fearless_simd::{Level, Simd};
 use vello_common::filter::FilterData;
 use vello_common::geometry::RectU16;
-use vello_common::mask::Mask;
-use vello_common::paint::{ImageResolver, Paint, PremulColor};
+use vello_common::mask::OwnedMask;
+use vello_common::paint::{ImageResolver, PaintHandle, PremulColor};
 use vello_common::pixmap::{Pixmap, PixmapMut};
-use vello_common::record::{
-    CommandRecorder, LayerClip, LayerProps, Node, PoppedLayer, RecordedLayerKind,
-};
+use vello_common::record::{CommandRecorder, LayerProps, Node, RecordedLayerKind};
 use vello_common::strip_generator::{GenerationMode, StripStorage};
-use vello_common::util::strip_bbox;
 use vello_common::viewport::ViewportState;
 
 /// Single-threaded implementation of the rendering dispatcher.
@@ -205,16 +203,27 @@ impl SingleThreadedDispatcher {
     fn record_fill(
         &mut self,
         strip_start: usize,
-        paint: Paint,
+        paint: PaintHandle,
         blend_mode: BlendMode,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
     ) {
+        let mask = self.shift_mask(mask);
         let strip_end = self.strip_storage.strips.len();
         let strip_range = strip_start..strip_end;
         let strips = &self.strip_storage.strips[strip_range.start..strip_range.end];
         let draw = RecordedFill::new(0, strip_range, paint, blend_mode, mask);
 
         self.recorder.push_draw(draw, strips);
+    }
+
+    /// Shift `mask` by the root transform, like the geometry drawn inside filter layers.
+    fn shift_mask(&self, mask: Option<OwnedMask>) -> Option<OwnedMask> {
+        let shift = self.viewport.root_transform().translation();
+        mask.map(|mask| OwnedMask {
+            x: mask.x.saturating_add(shift.x as i32),
+            y: mask.y.saturating_add(shift.y as i32),
+            ..mask
+        })
     }
 
     fn rasterize_filter_layers<S: Simd, F: FineKernel<S>>(
@@ -225,170 +234,69 @@ impl SingleThreadedDispatcher {
     ) -> FilterContext {
         // TODO: Reuse across frames so that pixmaps can be reused.
         let mut filter_ctx = FilterContext::new(self.recorder.layers.len());
-        let mut rasterized = alloc::vec![false; self.recorder.layers.len()];
-        // Rasterize each filter layer after every filter layer its contents composite. Nesting
-        // alone would allow a reverse walk in creation order, but a backdrop filter is created
-        // *after* the layers its snapshot references, so dependency order is what is required.
-        for id in self.recorder.filter_layers.iter().copied() {
-            self.rasterize_filter_layer::<S, F>(
+        // A backdrop can reference a previously completed filter as well as being nested in
+        // another filter. Completion order satisfies both dependencies in a single linear pass.
+        for &id in self.recorder.completed_filter_layers() {
+            let RecordedLayerKind::Filter {
+                filter_data: filter_plan,
+                placement,
+            } = &self.recorder.layers[id as usize].kind
+            else {
+                unreachable!("filter_layers only contains filter layers");
+            };
+            let pixmap_bbox = placement.pixmap_bbox();
+            if pixmap_bbox.is_empty() {
+                continue;
+            }
+
+            let width = pixmap_bbox.width();
+            let height = pixmap_bbox.height();
+            // TODO: See https://github.com/linebender/vello/pull/1701#discussion_r3400709986, explore
+            // using pools for more resources.
+            let mut pixmap = Pixmap::new(width, height);
+            let params = FineRenderParams {
+                scene_size: (width, height),
+                target_offset: (0, 0),
+            };
+
+            self.bucket_and_rasterize::<S, F>(
                 simd,
-                id,
-                &mut filter_ctx,
-                &mut rasterized,
+                &self.recorder.layers[id as usize].nodes,
+                pixmap_bbox,
+                &filter_ctx,
+                (&mut pixmap).into(),
+                params,
+                TargetInit::Clear(PremulColor::from_alpha_color(AlphaColor::TRANSPARENT)),
+                false,
                 encoded_paints,
                 image_resolver,
             );
+
+            F::filter_layer(
+                &mut pixmap,
+                &filter_plan.filter,
+                filter_ctx.scratch(),
+                filter_plan.transform,
+            );
+
+            // Save the filtered pixmap to disk for debugging.
+            // #[cfg(all(debug_assertions, feature = "std", feature = "png"))]
+            // save_filtered_layer_debug(&pixmap, id);
+
+            filter_ctx.set_layer(id as usize, pixmap);
         }
 
         filter_ctx
     }
-
-    fn rasterize_filter_dependencies<S: Simd, F: FineKernel<S>>(
-        &self,
-        simd: S,
-        nodes: &[Node],
-        filter_ctx: &mut FilterContext,
-        rasterized: &mut [bool],
-        encoded_paints: &[EncodedPaint],
-        image_resolver: &dyn ImageResolver,
-    ) {
-        for node in nodes {
-            let Some(child) = node.layer else {
-                continue;
-            };
-            match &self.recorder.layers[child as usize].kind {
-                RecordedLayerKind::Filter { .. } => self.rasterize_filter_layer::<S, F>(
-                    simd,
-                    child,
-                    filter_ctx,
-                    rasterized,
-                    encoded_paints,
-                    image_resolver,
-                ),
-                RecordedLayerKind::Regular => self.rasterize_filter_dependencies::<S, F>(
-                    simd,
-                    &self.recorder.layers[child as usize].nodes,
-                    filter_ctx,
-                    rasterized,
-                    encoded_paints,
-                    image_resolver,
-                ),
-            }
-        }
-    }
-
-    fn rasterize_filter_layer<S: Simd, F: FineKernel<S>>(
-        &self,
-        simd: S,
-        id: u32,
-        filter_ctx: &mut FilterContext,
-        rasterized: &mut [bool],
-        encoded_paints: &[EncodedPaint],
-        image_resolver: &dyn ImageResolver,
-    ) {
-        if rasterized[id as usize] {
-            return;
-        }
-        rasterized[id as usize] = true;
-
-        let layer = &self.recorder.layers[id as usize];
-        self.rasterize_filter_dependencies::<S, F>(
-            simd,
-            &layer.nodes,
-            filter_ctx,
-            rasterized,
-            encoded_paints,
-            image_resolver,
-        );
-
-        let RecordedLayerKind::Filter {
-            filter_data: filter_plan,
-            placement,
-        } = &layer.kind
-        else {
-            return;
-        };
-        let pixmap_bbox = placement.pixmap_bbox;
-        if pixmap_bbox.is_empty() {
-            return;
-        }
-
-        let width = pixmap_bbox.width();
-        let height = pixmap_bbox.height();
-        // TODO: See https://github.com/linebender/vello/pull/1701#discussion_r3400709986, explore
-        // using pools for more resources.
-        let mut pixmap = Pixmap::new(width, height);
-        let params = FineRenderParams {
-            scene_size: (width, height),
-            target_offset: (0, 0),
-        };
-
-        self.bucket_and_rasterize::<S, F>(
-            simd,
-            &layer.nodes,
-            pixmap_bbox,
-            filter_ctx,
-            (&mut pixmap).into(),
-            params,
-            TargetInit::Clear(PremulColor::from_alpha_color(AlphaColor::TRANSPARENT)),
-            false,
-            encoded_paints,
-            image_resolver,
-        );
-
-        F::filter_layer(
-            &mut pixmap,
-            &filter_plan.filter,
-            filter_ctx.scratch(),
-            filter_plan.transform,
-        );
-
-        filter_ctx.set_layer(id as usize, pixmap);
-    }
 }
 
 impl Dispatcher for SingleThreadedDispatcher {
-    fn apply_backdrop_filter(
-        &mut self,
-        clip_path: &BezPath,
-        fill_rule: Fill,
-        clip_transform: Affine,
-        aliasing_threshold: Option<u8>,
-        filter_data: FilterData,
-    ) {
-        // Generated in the active layer's space: unlike `push_layer`, no root viewport is pushed,
-        // because the backdrop is a snapshot of content that is already recorded there.
-        let strip_start = self.strip_storage.strips.len();
-        let strip_storage = &mut self.strip_storage;
-        let clip = self
-            .viewport
-            .with_generator_and_clip(|strip_generator, existing_clip| {
-                strip_generator.generate_filled_path(
-                    clip_path,
-                    fill_rule,
-                    clip_transform,
-                    aliasing_threshold,
-                    strip_storage,
-                    existing_clip,
-                );
-
-                let strip_range = strip_start..strip_storage.strips.len();
-                LayerClip {
-                    bbox: strip_bbox(&strip_storage.strips[strip_range.clone()])
-                        .unwrap_or(RectU16::ZERO),
-                    strip_range,
-                    thread_idx: 0,
-                }
-            });
-
-        self.recorder.record_backdrop_filter(
-            LayerProps {
-                blend_mode: BlendMode::default(),
-                opacity: 1.0,
-                mask: None,
-                clip_path: Some(clip),
-            },
+    fn apply_backdrop_filter(&mut self, clip: Clip<'_>, filter_data: FilterData) {
+        self.viewport.record_backdrop_filter(
+            &mut self.recorder,
+            clip,
             filter_data,
+            &mut self.strip_storage,
         );
     }
 
@@ -401,10 +309,10 @@ impl Dispatcher for SingleThreadedDispatcher {
         path: &BezPath,
         fill_rule: Fill,
         transform: Affine,
-        paint: Paint,
+        paint: PaintHandle,
         blend_mode: BlendMode,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
     ) {
         let strip_start = self.strip_storage.strips.len();
         let strip_storage = &mut self.strip_storage;
@@ -416,7 +324,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                     transform,
                     aliasing_threshold,
                     strip_storage,
-                    clip_path,
+                    clip_path.map(|clip| clip.path),
                 );
             });
         self.record_fill(strip_start, paint, blend_mode, mask);
@@ -427,10 +335,10 @@ impl Dispatcher for SingleThreadedDispatcher {
         path: &BezPath,
         stroke: &Stroke,
         transform: Affine,
-        paint: Paint,
+        paint: PaintHandle,
         blend_mode: BlendMode,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
     ) {
         let strip_start = self.strip_storage.strips.len();
         let strip_storage = &mut self.strip_storage;
@@ -442,7 +350,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                     transform,
                     aliasing_threshold,
                     strip_storage,
-                    clip_path,
+                    clip_path.map(|clip| clip.path),
                 );
             });
         self.record_fill(strip_start, paint, blend_mode, mask);
@@ -451,9 +359,9 @@ impl Dispatcher for SingleThreadedDispatcher {
     fn fill_rect_fast(
         &mut self,
         rect: &Rect,
-        paint: Paint,
+        paint: PaintHandle,
         blend_mode: BlendMode,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
     ) {
         let strip_start = self.strip_storage.strips.len();
         let strip_storage = &mut self.strip_storage;
@@ -472,36 +380,16 @@ impl Dispatcher for SingleThreadedDispatcher {
         blend_mode: BlendMode,
         opacity: f32,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<OwnedMask>,
         filter_data: Option<FilterData>,
     ) {
-        if let Some(filter_data) = &filter_data {
-            self.viewport.push_root_viewport(filter_data);
-        }
-
-        let clip_path = clip_path.map(|clip_path| {
-            let strip_start = self.strip_storage.strips.len();
-            let strip_storage = &mut self.strip_storage;
-            self.viewport
-                .with_generator_and_clip(|strip_generator, existing_clip| {
-                    strip_generator.generate_filled_path(
-                        clip_path,
-                        fill_rule,
-                        clip_transform,
-                        aliasing_threshold,
-                        strip_storage,
-                        existing_clip,
-                    );
-
-                    let strip_range = strip_start..strip_storage.strips.len();
-                    LayerClip {
-                        bbox: strip_bbox(&strip_storage.strips[strip_range.clone()])
-                            .unwrap_or(RectU16::ZERO),
-                        strip_range,
-                        thread_idx: 0,
-                    }
-                })
-        });
+        let mask = self.shift_mask(mask);
+        let clip_path = self.viewport.push_layer(
+            clip_path.map(|path| (path, fill_rule, clip_transform, aliasing_threshold)),
+            blend_mode,
+            filter_data.as_ref(),
+            &mut self.strip_storage,
+        );
 
         self.recorder.push_layer(
             LayerProps {
@@ -515,12 +403,7 @@ impl Dispatcher for SingleThreadedDispatcher {
     }
 
     fn pop_layer(&mut self) {
-        match self.recorder.pop_layer() {
-            PoppedLayer::Regular => {}
-            PoppedLayer::Filter => {
-                self.viewport.pop_root_viewport();
-            }
-        }
+        self.viewport.pop_layer(self.recorder.pop_layer());
     }
 
     fn reset(&mut self, width: u16, height: u16) {
@@ -619,15 +502,23 @@ impl Dispatcher for SingleThreadedDispatcher {
         aliasing_threshold: Option<u8>,
     ) {
         self.viewport
-            .push_clip(path, fill_rule, transform, aliasing_threshold);
+            .push_clip_path(path, fill_rule, transform, aliasing_threshold);
     }
 
-    fn pop_clip_path(&mut self) {
+    fn push_clip_rect(&mut self, rect: &Rect) {
+        self.viewport.push_clip_rect(rect);
+    }
+
+    fn pop_clip(&mut self) {
         self.viewport.pop_clip();
     }
 
     fn is_multi_threaded(&self) -> bool {
         false
+    }
+
+    fn root_transform(&self) -> Affine {
+        self.viewport.root_transform()
     }
 }
 
@@ -670,7 +561,7 @@ mod tests {
             &Rect::new(0.0, 0.0, 50.0, 50.0).to_path(0.1),
             Fill::NonZero,
             Affine::IDENTITY,
-            Paint::Solid(PremulColor::from_alpha_color(BLUE)),
+            PaintHandle::Solid(PremulColor::from_alpha_color(BLUE)),
             BlendMode::default(),
             None,
             None,

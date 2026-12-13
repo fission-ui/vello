@@ -7,7 +7,7 @@
 //! CSS filter functions and low-level SVG filter primitives. The API is designed
 //! to follow the W3C Filter Effects Module Level 1 specification.
 //!
-//! See: <https://drafts.fxtf.org/filter-effects/>
+//! See: <https://www.w3.org/TR/filter-effects-1/>
 //!
 //! ## Implementation Status
 //!
@@ -15,29 +15,26 @@
 //!
 //! **Filter Functions:**
 //! - `Blur` - Gaussian blur effect
-//!
-//! **Filter Primitives (Single Use Only):**
-//! - `Flood` - Solid color fill
-//! - `GaussianBlur` - Gaussian blur filter
-//! - `DropShadow` - Drop shadow effect (compound primitive)
-//! - `DropShadowOnly` - Drop shadow effect without the original input
-//! - `Offset` - Translation/shift (single primitive)
-//!
-//! **Note:** Currently only single primitive filters are supported. Filter graphs with
-//! multiple connected primitives are not yet implemented.
-//!
-//! ### 🚧 Not Yet Implemented
-//!
-//! **Core Features:**
-//! - `FilterGraph` execution - Chaining multiple filter primitives together
-//! - `FilterInputs` - Connecting primitives to create complex effects
-//!
-//! **Filter Functions:**
 //! - `Brightness`, `Contrast`, `Grayscale`, `HueRotate`, `Invert`,
 //!   `Opacity`, `Saturate`, `Sepia`
 //!
 //! **Filter Primitives:**
+//! - `Flood` - Solid color fill
+//! - `GaussianBlur` - Gaussian blur filter
+//! - `DropShadow` - Drop shadow effect (compound primitive)
+//! - `DropShadowOnly` - Drop shadow effect without the original input
+//! - `Offset` - Translation/shift
 //! - `ColorMatrix` - Matrix-based color transformation
+//!
+//! **Note:** Only linear chains are currently supported.
+//!
+//! ### 🚧 Not Yet Implemented
+//!
+//! **Core Features:**
+//! - `FilterGraph` execution - Branching and merging graphs beyond linear chains
+//! - `FilterInputs` - Connecting primitives to create complex effects
+//!
+//! **Filter Primitives:**
 //! - `Composite` - Porter-Duff compositing operations
 //! - `Blend` - Blend mode operations
 //! - `Morphology` - Dilate/erode operations
@@ -78,43 +75,25 @@ impl Filter {
         Self::from_primitive(function.to_primitive())
     }
 
-    /// Create a filter that applies several filter functions in order.
-    ///
-    /// This is CSS's `filter: blur(8px) saturate(1.8)`: each function runs on the result of
-    /// the one before it.
+    /// Apply several CSS filter functions in order, e.g. blur followed by saturation.
     pub fn from_functions(functions: impl IntoIterator<Item = FilterFunction>) -> Self {
         Self::from_primitives(functions.into_iter().map(FilterFunction::to_primitive))
     }
 
-    /// Create a filter that applies several primitives in order, each consuming the previous
-    /// result.
+    /// Apply primitives in sequence, each consuming the previous result.
     pub fn from_primitives(primitives: impl IntoIterator<Item = FilterPrimitive>) -> Self {
         let mut graph = FilterGraph::new();
-        let mut last = None;
         for primitive in primitives {
-            last = Some(graph.add(primitive, None));
+            graph.add(primitive, None);
         }
-        if let Some(output) = last {
-            graph.set_output(output);
-        }
-
         Self {
             graph: Arc::new(graph),
         }
     }
 
-    /// Create a filter system from a filter primitive.
-    ///
-    /// Creates a simple filter graph with a single primitive.
-    /// Use this for direct access to low-level SVG filter operations.
+    /// Create a filter from a single primitive.
     pub fn from_primitive(primitive: FilterPrimitive) -> Self {
-        let mut graph = FilterGraph::new();
-        let filter_id = graph.add(primitive, None);
-        graph.set_output(filter_id);
-
-        Self {
-            graph: Arc::new(graph),
-        }
+        Self::from_primitives([primitive])
     }
 
     // Note: We could simplify this by just returning a single union rect and combining
@@ -165,9 +144,9 @@ impl Filter {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FilterGraph {
     /// All filter primitives in the graph, stored in insertion order.
-    pub primitives: SmallVec<[FilterPrimitive; 1]>,
+    primitives: SmallVec<[FilterPrimitive; 1]>,
     /// The final output filter ID whose result is the output of this graph.
-    pub output: FilterId,
+    output: FilterId,
     /// Next available filter ID (monotonically increasing counter).
     next_id: u16,
     /// Accumulated filter expansion from all primitives in the graph, cached in user space.
@@ -194,33 +173,63 @@ impl FilterGraph {
         }
     }
 
-    /// Add a filter primitive with optional inputs.
+    /// Append a primitive to the graph and make it the output.
     ///
-    /// Returns a `FilterId` that can be referenced by other primitives.
-    /// Automatically updates the accumulated source and filter expansion requirements.
+    /// # Panics
     ///
-    /// Primitives are currently applied in insertion order, each consuming the result of the
-    /// one before it; explicit `inputs` are not yet honoured. Because the primitives run in
-    /// sequence, their expansions compose additively: a blur following an offset must reach
-    /// as far as the offset moved the content *plus* its own radius, which a union of the two
-    /// rectangles would under-allocate.
-    pub fn add(&mut self, primitive: FilterPrimitive, _inputs: Option<FilterInputs>) -> FilterId {
+    /// Panics if `inputs` is `Some` and not the previous result (`SourceGraphic` for the first),
+    /// as only linear filter chains are currently supported.
+    pub fn add(&mut self, primitive: FilterPrimitive, inputs: Option<FilterInputs>) -> FilterId {
+        if let Some(inputs) = inputs {
+            let expected = match self.next_id.checked_sub(1) {
+                Some(previous) => FilterInput::Result(FilterId(previous)),
+                None => FilterInput::Source(FilterSource::SourceGraphic),
+            };
+            assert!(
+                inputs.primary == expected && inputs.secondary.is_none(),
+                "only linear filter chains are currently supported"
+            );
+        }
+
         let id = FilterId(self.next_id);
         self.next_id += 1;
 
+        // TODO: Track each primitive's expansion from its inputs and report the output's, so that
+        // branching graphs and unused primitives don't overestimate it.
         self.filter_expansion =
-            compose_expansion(self.filter_expansion, primitive.filter_expansion());
+            compose_expansions(self.filter_expansion, primitive.filter_expansion());
         self.source_expansion =
-            compose_expansion(self.source_expansion, primitive.source_expansion());
+            compose_expansions(self.source_expansion, primitive.source_expansion());
 
         self.primitives.push(primitive);
+        self.output = id;
 
         id
     }
 
     /// Set the output filter for the graph.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `output` is not the last primitive, as only linear filter chains are currently
+    /// supported.
     pub fn set_output(&mut self, output: FilterId) {
+        assert_eq!(
+            Some(output.0),
+            self.next_id.checked_sub(1),
+            "only linear filter chains are currently supported"
+        );
         self.output = output;
+    }
+
+    /// The primitives of the graph, in insertion order.
+    pub fn primitives(&self) -> &[FilterPrimitive] {
+        &self.primitives
+    }
+
+    /// The filter ID whose result is the output of the graph.
+    pub fn output(&self) -> FilterId {
+        self.output
     }
 
     /// The filter expansion of all filters in the graph, see [`Filter::filter_expansion`].
@@ -253,7 +262,7 @@ pub enum FilterEffect {
 /// These match the CSS Filter Effects specification and provide simple,
 /// commonly-used visual effects without needing to construct a filter graph.
 ///
-/// See: <https://drafts.fxtf.org/filter-effects/#filter-functions>
+/// See: <https://www.w3.org/TR/filter-effects-1/#filter-functions>
 #[derive(Debug, Clone)]
 pub enum FilterFunction {
     /// Gaussian blur effect.
@@ -273,11 +282,6 @@ pub enum FilterFunction {
         /// approximately 3 times this value in each direction.
         radius: f32,
     },
-    //
-    // ============================================================
-    // TODO: The following filter functions are not yet implemented
-    // ============================================================
-    //
     /// Brightness adjustment.
     ///
     /// Adjusts the brightness of the input image using a linear multiplier.
@@ -351,7 +355,7 @@ pub enum FilterFunction {
 /// beyond the original image boundaries. This is particularly important for blur and
 /// convolution operations near edges.
 ///
-/// See: <https://drafts.fxtf.org/filter-effects/#element-attrdef-filter-primitive-edgemode>
+/// See: <https://www.w3.org/TR/filter-effects-1/#element-attrdef-fegaussianblur-edgemode>
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeMode {
     /// Extend by duplicating edge pixels (clamp to edge).
@@ -383,7 +387,7 @@ pub enum EdgeMode {
 /// filter primitives. They can be combined in a `FilterGraph` to create sophisticated
 /// visual effects.
 ///
-/// See: <https://drafts.fxtf.org/filter-effects/#FilterPrimitivesOverview>
+/// See: <https://www.w3.org/TR/filter-effects-1/#FilterPrimitivesOverview>
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterPrimitive {
     /// Generate a solid color fill.
@@ -396,23 +400,22 @@ pub enum FilterPrimitive {
     },
     /// Gaussian blur filter.
     ///
-    /// Applies a Gaussian blur using the specified standard deviation (σ).
-    /// The effective blur range (distance over which pixels are sampled) is
-    /// approximately 3 × `std_deviation`, as this captures ~99.7% of the
-    /// Gaussian distribution.
+    /// Applies a Gaussian blur with a standard deviation (σ) per axis, like SVG's
+    /// `stdDeviation="x y"`; equal values give a uniform blur. The effective blur
+    /// range (distance over which pixels are sampled) is approximately 3σ along
+    /// each axis, as this captures ~99.7% of the Gaussian distribution.
     GaussianBlur {
-        /// Standard deviation for the blur kernel. Larger values create more blur.
-        /// Must be non-negative. A value of 0 means no blur.
+        /// Standard deviation of the blur kernel along the x-axis. Larger values
+        /// create more blur. `0` or a negative value leaves the axis unblurred.
         ///
         /// This directly corresponds to the σ (sigma) parameter in the Gaussian
         /// function. The visible blur effect extends approximately 3σ in each direction.
-        ///
-        /// TODO: Per the W3C specification, this should support separate x and y values.
-        /// The spec allows `stdDeviation` to be either one number (applied to both axes)
-        /// or two numbers (first for x-axis, second for y-axis). Currently only uniform
-        /// blur is supported. Consider changing to `(f32, f32)` or a dedicated type.
-        std_deviation: f32,
+        std_deviation_x: f32,
+        /// Standard deviation of the blur kernel along the y-axis, see
+        /// `std_deviation_x`.
+        std_deviation_y: f32,
         /// Edge mode determining how pixels beyond the input bounds are handled.
+        /// Only [`EdgeMode::None`] is currently supported.
         edge_mode: EdgeMode,
     },
     /// Drop shadow effect (compound primitive).
@@ -421,7 +424,7 @@ pub enum FilterPrimitive {
     /// and compositing it with the original. This is a compound operation that
     /// combines multiple primitive operations into one.
     ///
-    /// See: <https://drafts.fxtf.org/filter-effects-2/#feDropShadowElement>
+    /// See: <https://www.w3.org/TR/filter-effects-1/#feDropShadowElement>
     DropShadow {
         /// Horizontal offset of the shadow in pixels. Positive values shift right.
         dx: f32,
@@ -433,6 +436,7 @@ pub enum FilterPrimitive {
         color: AlphaColor<Srgb>,
         /// Edge mode for handling boundaries during blur operation.
         /// Default is `EdgeMode::None` per SVG spec.
+        /// Only [`EdgeMode::None`] is currently supported.
         edge_mode: EdgeMode,
     },
     /// Same as [`FilterPrimitive::DropShadow`], but without compositing the original
@@ -448,13 +452,9 @@ pub enum FilterPrimitive {
         /// channels are ignored, and this color's alpha controls shadow opacity.
         color: AlphaColor<Srgb>,
         /// Edge mode for handling boundaries during blur operation.
+        /// Only [`EdgeMode::None`] is currently supported.
         edge_mode: EdgeMode,
     },
-    //
-    // ============================================================
-    // TODO: The following filter primitives are not yet implemented
-    // ============================================================
-    //
     /// Matrix-based color transformation.
     ///
     /// Applies a 4x5 matrix transformation to colors, allowing arbitrary
@@ -475,6 +475,7 @@ pub enum FilterPrimitive {
         dy: f32,
     },
 
+    // The following primitives are not yet implemented.
     /// Composite two inputs using Porter-Duff compositing operations.
     ///
     /// Combines two input images using standard compositing operators
@@ -598,12 +599,26 @@ pub enum FilterPrimitive {
 }
 
 impl FilterPrimitive {
+    /// A Gaussian blur with the same standard deviation along both axes.
+    pub fn gaussian_blur(std_deviation: f32, edge_mode: EdgeMode) -> Self {
+        Self::GaussianBlur {
+            std_deviation_x: std_deviation,
+            std_deviation_y: std_deviation,
+            edge_mode,
+        }
+    }
+
     /// The filter expansion of the primitive, see [`Filter::filter_expansion`].
     pub fn filter_expansion(&self) -> Rect {
         match self {
-            Self::GaussianBlur { std_deviation, .. } => {
-                let radius = blur_radius(*std_deviation);
-                Rect::new(-radius, -radius, radius, radius)
+            Self::GaussianBlur {
+                std_deviation_x,
+                std_deviation_y,
+                ..
+            } => {
+                let radius_x = blur_radius(*std_deviation_x);
+                let radius_y = blur_radius(*std_deviation_y);
+                Rect::new(-radius_x, -radius_y, radius_x, radius_y)
             }
             Self::Offset { dx, dy } => {
                 // Offset shifts pixels; expand bounds asymmetrically so shifted content isn't cut.
@@ -656,34 +671,14 @@ impl FilterPrimitive {
                 dx,
                 dy,
                 ..
-            } => {
-                let blur_radius = blur_radius(*std_deviation);
-                let dx = -f64::from(*dx);
-                let dy = -f64::from(*dy);
-
-                Rect::new(
-                    (dx - blur_radius).min(0.0),
-                    (dy - blur_radius).min(0.0),
-                    (dx + blur_radius).max(0.0),
-                    (dy + blur_radius).max(0.0),
-                )
-            }
+            } => compose_expansions(
+                // The renderers offset the source before blurring it.
+                Self::Offset { dx: *dx, dy: *dy }.source_expansion(),
+                Self::gaussian_blur(*std_deviation, EdgeMode::None).source_expansion(),
+            ),
             _ => self.filter_expansion(),
         }
     }
-}
-
-/// Compose the expansion of two filters applied in sequence.
-///
-/// Both rectangles contain the origin, so adding their edges is the Minkowski sum of the two
-/// expansion regions.
-fn compose_expansion(first: Rect, second: Rect) -> Rect {
-    Rect::new(
-        first.x0 + second.x0,
-        first.y0 + second.y0,
-        first.x1 + second.x1,
-        first.y1 + second.y1,
-    )
 }
 
 impl FilterFunction {
@@ -694,10 +689,7 @@ impl FilterFunction {
     /// including values outside `[0, 1]` for the functions that allow them.
     pub fn to_primitive(self) -> FilterPrimitive {
         match self {
-            Self::Blur { radius } => FilterPrimitive::GaussianBlur {
-                std_deviation: radius,
-                edge_mode: EdgeMode::default(),
-            },
+            Self::Blur { radius } => FilterPrimitive::gaussian_blur(radius, EdgeMode::default()),
             Self::Brightness { amount } => FilterPrimitive::ColorMatrix {
                 matrix: linear_rgb_matrix(amount, 0.0),
             },
@@ -708,7 +700,7 @@ impl FilterFunction {
                 matrix: linear_rgb_matrix(1.0 - 2.0 * amount, amount),
             },
             Self::Opacity { amount } => {
-                let mut matrix = IDENTITY_COLOR_MATRIX;
+                let mut matrix = matrices::IDENTITY;
                 matrix[18] = amount;
                 FilterPrimitive::ColorMatrix { matrix }
             }
@@ -804,14 +796,6 @@ impl FilterFunction {
     }
 }
 
-/// The 4x5 identity colour matrix.
-const IDENTITY_COLOR_MATRIX: [f32; 20] = [
-    1.0, 0.0, 0.0, 0.0, 0.0, //
-    0.0, 1.0, 0.0, 0.0, 0.0, //
-    0.0, 0.0, 1.0, 0.0, 0.0, //
-    0.0, 0.0, 0.0, 1.0, 0.0,
-];
-
 /// A matrix scaling the colour channels by `slope` and adding `intercept`, leaving alpha alone.
 ///
 /// This is `feComponentTransfer type="linear"` on R, G and B, which is how the specification
@@ -851,6 +835,15 @@ fn saturate_matrix(s: f32) -> [f32; 20] {
     ]
 }
 
+fn compose_expansions(first: Rect, second: Rect) -> Rect {
+    Rect::new(
+        first.x0.min(0.0) + second.x0.min(0.0),
+        first.y0.min(0.0) + second.y0.min(0.0),
+        first.x1.max(0.0) + second.x1.max(0.0),
+        first.y1.max(0.0) + second.y1.max(0.0),
+    )
+}
+
 fn blur_radius(std_deviation: f32) -> f64 {
     // Gaussian blur expands uniformly by 3*sigma (covers 99.7% of distribution)
     f64::from(std_deviation * 3.0)
@@ -858,7 +851,7 @@ fn blur_radius(std_deviation: f32) -> f64 {
 
 #[cfg(test)]
 mod expansion_tests {
-    use super::FilterPrimitive;
+    use super::{FilterGraph, FilterPrimitive};
     use crate::color::palette::css::RED;
     use crate::filter_effects::EdgeMode;
     use crate::kurbo::Rect;
@@ -874,7 +867,7 @@ mod expansion_tests {
     }
 
     #[test]
-    fn drop_shadow_expansion_combines_blur_and_offset_tightly() {
+    fn drop_shadow_expansion_combines_blur_and_offset() {
         let p = FilterPrimitive::DropShadow {
             dx: 20.0,
             dy: -10.0,
@@ -884,7 +877,28 @@ mod expansion_tests {
         };
 
         assert_eq!(p.filter_expansion(), Rect::new(-4.0, -34.0, 44.0, 14.0));
-        assert_eq!(p.source_expansion(), Rect::new(-44.0, -14.0, 4.0, 34.0));
+        assert_eq!(p.source_expansion(), Rect::new(-44.0, -24.0, 24.0, 34.0));
+    }
+
+    #[test]
+    fn single_primitive_graph_matches_primitive() {
+        let p = FilterPrimitive::Offset { dx: 2.5, dy: -3.0 };
+        let mut graph = FilterGraph::new();
+        graph.add(p.clone(), None);
+
+        assert_eq!(graph.filter_expansion, p.filter_expansion());
+        assert_eq!(graph.source_expansion, p.source_expansion());
+    }
+
+    #[test]
+    fn chained_expansions_are_summed() {
+        let mut graph = FilterGraph::new();
+        graph.add(FilterPrimitive::gaussian_blur(2.0, EdgeMode::None), None);
+        graph.add(FilterPrimitive::Offset { dx: 10.0, dy: -4.0 }, None);
+        graph.add(FilterPrimitive::gaussian_blur(1.0, EdgeMode::None), None);
+
+        assert_eq!(graph.filter_expansion, Rect::new(-9.0, -13.0, 19.0, 9.0));
+        assert_eq!(graph.source_expansion, Rect::new(-19.0, -9.0, 9.0, 13.0));
     }
 }
 
@@ -1084,7 +1098,7 @@ pub enum CompositeOperator {
 /// of two layers. Unlike compositing operators which deal with alpha, blend modes
 /// focus on color mixing while preserving the compositing behavior.
 ///
-/// See: <https://drafts.fxtf.org/compositing/#blending>
+/// See: <https://www.w3.org/TR/compositing-1/#blending>
 pub type BlendMode = peniko::Mix;
 
 /// Morphological operators for dilate/erode operations.

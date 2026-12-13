@@ -220,7 +220,10 @@ fn fill_path_ms(fill: CmdFill, local_id: vec2<u32>, result: ptr<function, array<
             }
             let el_ix = lo;
             let last_pixel = i + 1u == sh_count[el_ix];
-            let sub_ix = i - select(0u, sh_count[el_ix - 1u], el_ix > 0u);
+            var sub_ix = i;
+            if el_ix > 0u {
+                sub_ix -= sh_count[el_ix - 1u];
+            }
             let seg_off = fill.seg_data + batch * WG_SIZE + el_ix;
             let segment = segments[seg_off];
             // Coordinates are relative to tile origin
@@ -576,7 +579,10 @@ fn fill_path_ms_evenodd(fill: CmdFill, local_id: vec2<u32>, result: ptr<function
             }
             let el_ix = lo;
             let last_pixel = i + 1u == sh_count[el_ix];
-            let sub_ix = i - select(0u, sh_count[el_ix - 1u], el_ix > 0u);
+            var sub_ix = i;
+            if el_ix > 0u {
+                sub_ix -= sh_count[el_ix - 1u];
+            }
             let seg_off = fill.seg_data + batch * WG_SIZE + el_ix;
             let segment = segments[seg_off];
             let xy0_in = segment.point0;
@@ -750,9 +756,15 @@ fn read_blur_rect(cmd_ix: u32) -> CmdBlurRect {
     let width = bitcast<f32>(info[info_offset + 6u]);
     let height = bitcast<f32>(info[info_offset + 7u]);
     let radius = bitcast<f32>(info[info_offset + 8u]);
-    let std_dev = bitcast<f32>(info[info_offset + 9u]);
+    // The encoded `std_dev` carries two values: its magnitude is the standard deviation, and
+    // its sign bit is the invert flag (see `DrawBlurRoundedRect` in `vello_encoding`).
+    // The flag is read from the raw bits rather than by comparing against zero, as an inverse
+    // blur with a standard deviation of zero is encoded as `-0.0`.
+    let std_dev_bits = info[info_offset + 9u];
+    let std_dev = abs(bitcast<f32>(std_dev_bits));
+    let invert = std_dev_bits >> 31u;
 
-    return CmdBlurRect(rgba_color, matrx, xlat, width, height, radius, std_dev);
+    return CmdBlurRect(rgba_color, matrx, xlat, width, height, radius, std_dev, invert);
 }
 
 fn read_lin_grad(cmd_ix: u32) -> CmdLinGrad {
@@ -1177,24 +1189,26 @@ fn main(
 
                 let blur = read_blur_rect(cmd_ix);
 
+                // The approximation's constants are fitted to erf(x / s), a Gaussian with standard
+                // deviation s / sqrt(2), so every term takes s = std_dev * sqrt(2).
                 // Avoid division by 0
-                let std_dev = max(blur.std_dev, 1e-5);
-                let inv_std_dev = 1.0 / std_dev;
+                let erf_scale = sqrt(2.0) * max(blur.std_dev, 1e-5);
+                let inv_erf_scale = 1.0 / erf_scale;
                 
                 let min_edge = min(blur.width, blur.height);
                 let radius_max = 0.5 * min_edge;
-                let r0 = min(hypot(blur.radius, std_dev * 1.15), radius_max);
-                let r1 = min(hypot(blur.radius, std_dev * 2.0), radius_max);
+                let r0 = min(hypot(blur.radius, erf_scale * 1.15), radius_max);
+                let r1 = min(hypot(blur.radius, erf_scale * 2.0), radius_max);
 
                 let exponent = 2.0 * r1 / r0;
                 let inv_exponent = 1.0 / exponent;
                 
                 // Pull in long end (make less eccentric).
-                let delta = 1.25 * std_dev * (exp(-pow(0.5 * inv_std_dev * blur.width, 2.0)) - exp(-pow(0.5 * inv_std_dev * blur.height, 2.0)));
+                let delta = 1.25 * erf_scale * (exp(-pow(0.5 * inv_erf_scale * blur.width, 2.0)) - exp(-pow(0.5 * inv_erf_scale * blur.height, 2.0)));
                 let width = blur.width + min(delta, 0.0);
                 let height = blur.height - max(delta, 0.0);
 
-                let scale = 0.5 * erf7(inv_std_dev * 0.5 * (max(width, height) - 0.5 * blur.radius));
+                let scale = 0.5 * erf7(inv_erf_scale * 0.5 * (max(width, height) - 0.5 * blur.radius));
 
                 let blur_rgba = unpack4x8unorm(blur.rgba_color);
 
@@ -1214,7 +1228,10 @@ fn main(
                     let d_pos = pow(pow(x1, exponent) + pow(y1, exponent), inv_exponent);
                     let d_neg = min(max(x0, y0), 0.0);
                     let d = d_pos + d_neg - r1;
-                    let alpha = scale * (erf7(inv_std_dev * (min_edge + d)) - erf7(inv_std_dev * d));
+                    let blur_coverage = scale * (erf7(inv_erf_scale * (min_edge + d)) - erf7(inv_erf_scale * d));
+                    // When `invert` is set, paint the inverse (1 - alpha) coverage, used to
+                    // implement inset box shadows.
+                    let alpha = select(blur_coverage, 1.0 - blur_coverage, blur.invert != 0u);
 
                     let fg_rgba = blur_rgba * alpha;
                     let fg_i = fg_rgba * area[i];

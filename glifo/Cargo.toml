@@ -1,14 +1,14 @@
 [package]
 workspace = ".."
 name = "fission-glifo"
-version = "0.3.0-fission.1"
+version = "0.6.0-fission.1"
 description = "Glifo provides APIs for efficiently rendering text."
 keywords = ["text", "layout"]
 categories = ["gui", "graphics"]
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-repository = "https://github.com/worka-ai/vello"
+repository = "https://github.com/fission-ui/vello"
 
 [package.metadata.docs.rs]
 all-features = true

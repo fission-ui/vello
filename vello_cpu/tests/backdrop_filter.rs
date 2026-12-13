@@ -5,12 +5,23 @@
 
 use vello_cpu::color::palette::css;
 use vello_cpu::filter_effects::{Filter, FilterFunction};
-use vello_cpu::kurbo::{Rect, Shape};
+use vello_cpu::kurbo::{Affine, Rect, Shape};
 use vello_cpu::peniko::color::PremulRgba8;
-use vello_cpu::{Pixmap, RenderContext, Resources};
+use vello_cpu::{FillDraw, Layer, Pixmap, RenderContext, RenderSettings, Resources};
 
 const W: u16 = 64;
 const H: u16 = 16;
+
+fn context(num_threads: u16) -> RenderContext {
+    RenderContext::new_with(
+        W,
+        H,
+        RenderSettings {
+            num_threads,
+            ..RenderSettings::default()
+        },
+    )
+}
 
 fn render(ctx: &mut RenderContext) -> Pixmap {
     let mut pixmap = Pixmap::new(W, H);
@@ -21,10 +32,14 @@ fn render(ctx: &mut RenderContext) -> Pixmap {
 }
 
 fn split_red_blue(ctx: &mut RenderContext) {
-    ctx.set_paint(css::RED);
-    ctx.fill_rect(&Rect::new(0.0, 0.0, 32.0, f64::from(H)));
-    ctx.set_paint(css::BLUE);
-    ctx.fill_rect(&Rect::new(32.0, 0.0, f64::from(W), f64::from(H)));
+    ctx.fill(FillDraw::new(
+        Rect::new(0.0, 0.0, 32.0, f64::from(H)),
+        css::RED,
+    ));
+    ctx.fill(FillDraw::new(
+        Rect::new(32.0, 0.0, f64::from(W), f64::from(H)),
+        css::BLUE,
+    ));
 }
 
 fn clip(x0: f64, x1: f64) -> vello_cpu::kurbo::BezPath {
@@ -33,11 +48,12 @@ fn clip(x0: f64, x1: f64) -> vello_cpu::kurbo::BezPath {
 
 #[test]
 fn blur_mixes_across_the_boundary_inside_the_clip_only() {
-    let mut ctx = RenderContext::new(W, H);
+    let mut ctx = context(0);
     split_red_blue(&mut ctx);
     ctx.apply_backdrop_filter(
         &clip(16.0, 48.0),
         Filter::from_function(FilterFunction::Blur { radius: 4.0 }),
+        Affine::IDENTITY,
     );
     let pixmap = render(&mut ctx);
 
@@ -68,11 +84,12 @@ fn blur_mixes_across_the_boundary_inside_the_clip_only() {
 
 #[test]
 fn colour_filters_apply_inside_the_clip_only() {
-    let mut ctx = RenderContext::new(W, H);
+    let mut ctx = context(0);
     split_red_blue(&mut ctx);
     ctx.apply_backdrop_filter(
         &clip(0.0, 16.0),
         Filter::from_function(FilterFunction::Grayscale { amount: 1.0 }),
+        Affine::IDENTITY,
     );
     let pixmap = render(&mut ctx);
 
@@ -94,7 +111,7 @@ fn colour_filters_apply_inside_the_clip_only() {
 
 #[test]
 fn chained_functions_apply_in_order() {
-    let mut ctx = RenderContext::new(W, H);
+    let mut ctx = context(0);
     split_red_blue(&mut ctx);
     ctx.apply_backdrop_filter(
         &clip(16.0, 48.0),
@@ -102,6 +119,7 @@ fn chained_functions_apply_in_order() {
             FilterFunction::Blur { radius: 4.0 },
             FilterFunction::Grayscale { amount: 1.0 },
         ]),
+        Affine::IDENTITY,
     );
     let pixmap = render(&mut ctx);
 
@@ -114,18 +132,23 @@ fn chained_functions_apply_in_order() {
 
 #[test]
 fn a_backdrop_inside_a_layer_sees_only_that_layers_content() {
-    let mut ctx = RenderContext::new(W, H);
-    ctx.set_paint(css::RED);
-    ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(W), f64::from(H)));
+    let mut ctx = context(0);
+    ctx.fill(FillDraw::new(
+        Rect::new(0.0, 0.0, f64::from(W), f64::from(H)),
+        css::RED,
+    ));
 
-    ctx.push_opacity_layer(1.0);
-    ctx.set_paint(css::LIME);
-    ctx.fill_rect(&Rect::new(0.0, 0.0, 16.0, f64::from(H)));
+    ctx.push_layer(Layer::default().with_opacity(1.0), Affine::IDENTITY);
+    ctx.fill(FillDraw::new(
+        Rect::new(0.0, 0.0, 16.0, f64::from(H)),
+        css::LIME,
+    ));
     // The clip covers the lime rect and a transparent part of the layer. The red root is not
     // part of this layer's backdrop, so it must not be desaturated.
     ctx.apply_backdrop_filter(
         &clip(0.0, 40.0),
         Filter::from_function(FilterFunction::Grayscale { amount: 1.0 }),
+        Affine::IDENTITY,
     );
     ctx.pop_layer();
     let pixmap = render(&mut ctx);
@@ -149,10 +172,12 @@ fn a_backdrop_inside_a_layer_sees_only_that_layers_content() {
 
 #[test]
 fn a_backdrop_over_an_earlier_filter_layer_includes_it() {
-    let mut ctx = RenderContext::new(W, H);
-    ctx.push_filter_layer(Filter::from_function(FilterFunction::Blur { radius: 1.0 }));
-    ctx.set_paint(css::BLUE);
-    ctx.fill_rect(&Rect::new(8.0, 4.0, 56.0, 12.0));
+    let mut ctx = context(0);
+    ctx.push_layer(
+        Layer::default().with_filter(Filter::from_function(FilterFunction::Blur { radius: 1.0 })),
+        Affine::IDENTITY,
+    );
+    ctx.fill(FillDraw::new(Rect::new(8.0, 4.0, 56.0, 12.0), css::BLUE));
     ctx.pop_layer();
 
     // The backdrop's snapshot references the filter layer above, which is created before it.
@@ -160,6 +185,7 @@ fn a_backdrop_over_an_earlier_filter_layer_includes_it() {
     ctx.apply_backdrop_filter(
         &clip(16.0, 48.0),
         Filter::from_function(FilterFunction::Grayscale { amount: 1.0 }),
+        Affine::IDENTITY,
     );
     let pixmap = render(&mut ctx);
 
@@ -172,4 +198,37 @@ fn a_backdrop_over_an_earlier_filter_layer_includes_it() {
         inside.r.abs_diff(inside.b) <= 1,
         "and it must be desaturated, got {inside:?}"
     );
+}
+
+#[test]
+fn transformed_backdrop_applies_noncommuting_functions_in_order() {
+    let mut ctx = context(0);
+    split_red_blue(&mut ctx);
+    ctx.apply_backdrop_filter(
+        Rect::new(0.0, 0.0, 8.0, f64::from(H)),
+        Filter::from_functions([
+            FilterFunction::Brightness { amount: 0.5 },
+            FilterFunction::Invert { amount: 1.0 },
+        ]),
+        Affine::translate((12.0, 0.0)),
+    );
+    let pixmap = render(&mut ctx);
+    assert_eq!(pixmap.sample(4, 8).g, 0);
+    let filtered = pixmap.sample(16, 8);
+    assert!(filtered.r.abs_diff(128) <= 1, "{filtered:?}");
+    assert_eq!((filtered.g, filtered.b, filtered.a), (255, 255, 255));
+}
+
+#[cfg(feature = "multithreading")]
+#[test]
+fn unsupported_filters_do_not_displace_or_lose_multithreaded_draws() {
+    let mut ctx = context(1);
+    let blur = Filter::from_function(FilterFunction::Blur { radius: 5.0 });
+    ctx.push_layer(Layer::default().with_filter(blur.clone()), Affine::IDENTITY);
+    split_red_blue(&mut ctx);
+    ctx.pop_layer();
+    ctx.apply_backdrop_filter(&clip(0.0, 64.0), blur, Affine::IDENTITY);
+    let pixmap = render(&mut ctx);
+    assert_eq!(pixmap.sample(31, 8).r, 255);
+    assert_eq!(pixmap.sample(32, 8).b, 255);
 }

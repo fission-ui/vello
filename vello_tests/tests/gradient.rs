@@ -6,8 +6,9 @@ use crate::util::stops_blue_green_red_yellow;
 use smallvec::smallvec;
 use vello_common::color::palette::css::{BLACK, BLUE, GREEN, WHITE, YELLOW};
 use vello_common::color::{ColorSpaceTag, DynamicColor};
+use vello_common::draw::FillDraw;
 use vello_common::kurbo::{Point, Rect};
-use vello_common::peniko::{ColorStop, ColorStops, Gradient};
+use vello_common::peniko::{ColorStop, ColorStops, Gradient, InterpolationAlphaSpace};
 use vello_cpu::peniko::LinearGradientPosition;
 use vello_dev_macros::vello_test;
 
@@ -30,8 +31,43 @@ fn gradient_with_global_alpha(ctx: &mut impl Renderer) {
     }
     .multiply_alpha(0.5);
 
-    ctx.set_paint(gradient);
-    ctx.fill_rect(&rect);
+    ctx.fill(FillDraw::new(rect, &gradient));
+}
+
+#[vello_test(width = 200)]
+fn gradient_cache_key_distinguishes_alpha_interpolation(ctx: &mut impl Renderer) {
+    let premultiplied = Gradient {
+        kind: LinearGradientPosition {
+            start: Point::new(10.0, 0.0),
+            end: Point::new(190.0, 0.0),
+        }
+        .into(),
+        stops: ColorStops(smallvec![
+            ColorStop {
+                offset: 0.0,
+                color: DynamicColor::from_alpha_color(YELLOW.with_alpha(0.0)),
+            },
+            ColorStop {
+                offset: 1.0,
+                color: DynamicColor::from_alpha_color(BLUE),
+            },
+        ]),
+        interpolation_alpha_space: InterpolationAlphaSpace::Premultiplied,
+        ..Default::default()
+    };
+    let unpremultiplied = Gradient {
+        interpolation_alpha_space: InterpolationAlphaSpace::Unpremultiplied,
+        ..premultiplied.clone()
+    };
+
+    ctx.fill(FillDraw::new(
+        Rect::new(10.0, 10.0, 190.0, 45.0),
+        &premultiplied,
+    ));
+    ctx.fill(FillDraw::new(
+        Rect::new(10.0, 55.0, 190.0, 90.0),
+        &unpremultiplied,
+    ));
 }
 
 fn gradient_with_color_spaces(ctx: &mut impl Renderer, stops: ColorStops) {
@@ -55,8 +91,10 @@ fn gradient_with_color_spaces(ctx: &mut impl Renderer, stops: ColorStops) {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&Rect::new(10.0, cur_y, 190.0, cur_y + 30.0));
+        ctx.fill(FillDraw::new(
+            Rect::new(10.0, cur_y, 190.0, cur_y + 30.0),
+            &gradient,
+        ));
         cur_y += 40.0;
     }
 }
@@ -120,8 +158,7 @@ fn padded_stops(ctx: &mut impl Renderer, offset_1: f32, offset_2: f32) {
         ..Default::default()
     };
 
-    ctx.set_paint(gradient);
-    ctx.fill_rect(&rect);
+    ctx.fill(FillDraw::new(rect, &gradient));
 }
 
 #[vello_test]
@@ -148,6 +185,7 @@ mod linear {
     };
     use peniko::Extend;
     use std::f64::consts::PI;
+    use vello_common::draw::FillDraw;
     use vello_common::kurbo::{Affine, Point, Rect};
     use vello_common::peniko::{self, Gradient};
     use vello_cpu::peniko::LinearGradientPosition;
@@ -167,8 +205,7 @@ mod linear {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -185,8 +222,7 @@ mod linear {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     fn directional(ctx: &mut impl Renderer, start: Point, end: Point) {
@@ -198,8 +234,7 @@ mod linear {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -236,8 +271,7 @@ mod linear {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -269,8 +303,7 @@ mod linear {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test(cpu_u8_tolerance = 1)]
@@ -287,8 +320,7 @@ mod linear {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_path(&path);
+        ctx.fill(FillDraw::new(&path, &gradient));
     }
 
     // vello_gpu:
@@ -310,8 +342,7 @@ mod linear {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -329,8 +360,7 @@ mod linear {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     fn gradient_with_transform(
@@ -353,9 +383,7 @@ mod linear {
             ..Default::default()
         };
 
-        ctx.set_transform(transform);
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient).with_transform(transform));
     }
 
     #[vello_test]
@@ -467,6 +495,7 @@ mod radial {
     };
     use peniko::Extend;
     use std::f64::consts::PI;
+    use vello_common::draw::FillDraw;
     use vello_common::kurbo::{Affine, Point, Rect};
     use vello_common::peniko::GradientKind::Radial;
     use vello_common::peniko::{self, ColorStops, Gradient};
@@ -487,8 +516,7 @@ mod radial {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -521,8 +549,7 @@ mod radial {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -555,8 +582,7 @@ mod radial {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -594,8 +620,7 @@ mod radial {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     fn non_overlapping(ctx: &mut impl Renderer, radius: f32) {
@@ -612,8 +637,7 @@ mod radial {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -651,8 +675,7 @@ mod radial {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_path(&path);
+        ctx.fill(FillDraw::new(&path, &gradient));
     }
 
     fn gradient_with_transform(
@@ -677,9 +700,7 @@ mod radial {
             ..Default::default()
         };
 
-        ctx.set_transform(transform);
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient).with_transform(transform));
     }
 
     #[vello_test]
@@ -796,8 +817,7 @@ mod radial {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -815,8 +835,7 @@ mod radial {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -834,8 +853,61 @@ mod radial {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
+    }
+
+    #[vello_test]
+    fn gradient_radial_focal_on_circle_not_natively_focal(ctx: &mut impl Renderer) {
+        let rect = Rect::new(10.0, 10.0, 90.0, 90.0);
+
+        let gradient = Gradient {
+            kind: Radial(RadialGradientPosition {
+                start_center: Point::new(40.0, 50.0),
+                start_radius: 10.0,
+                end_center: Point::new(60.0, 50.0),
+                end_radius: 30.0,
+            }),
+            stops: stops_blue_green_red_yellow(),
+            ..Default::default()
+        };
+
+        ctx.fill(FillDraw::new(rect, &gradient));
+    }
+
+    #[vello_test]
+    fn gradient_radial_c1_inside_c0(ctx: &mut impl Renderer) {
+        let rect = Rect::new(10.0, 10.0, 90.0, 90.0);
+
+        let gradient = Gradient {
+            kind: Radial(RadialGradientPosition {
+                start_center: Point::new(50.0, 50.0),
+                start_radius: 40.0,
+                end_center: Point::new(55.0, 50.0),
+                end_radius: 10.0,
+            }),
+            stops: stops_blue_green_red_yellow(),
+            ..Default::default()
+        };
+
+        ctx.fill(FillDraw::new(rect, &gradient));
+    }
+
+    #[vello_test]
+    fn gradient_radial_swapped_not_well_behaved(ctx: &mut impl Renderer) {
+        let rect = Rect::new(10.0, 10.0, 90.0, 90.0);
+
+        let gradient = Gradient {
+            kind: Radial(RadialGradientPosition {
+                start_center: Point::new(30.0, 50.0),
+                start_radius: 20.0,
+                end_center: Point::new(70.0, 50.0),
+                end_radius: 0.0,
+            }),
+            stops: stops_blue_green_red_yellow(),
+            ..Default::default()
+        };
+
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     // See <https://github.com/linebender/vello/issues/1212>
@@ -855,8 +927,7 @@ mod radial {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 }
 
@@ -868,6 +939,7 @@ mod sweep {
         stops_green_blue_with_alpha,
     };
     use peniko::Extend;
+    use vello_common::draw::FillDraw;
     use vello_common::kurbo::{Affine, Point, Rect};
     use vello_common::peniko::{self, ColorStops, Gradient};
     use vello_cpu::peniko::SweepGradientPosition;
@@ -887,8 +959,7 @@ mod sweep {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -927,8 +998,7 @@ mod sweep {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_path(&path);
+        ctx.fill(FillDraw::new(&path, &gradient));
     }
 
     fn spread_method(ctx: &mut impl Renderer, extend: Extend) {
@@ -946,8 +1016,7 @@ mod sweep {
             ..Default::default()
         };
 
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient));
     }
 
     #[vello_test]
@@ -986,9 +1055,7 @@ mod sweep {
             ..Default::default()
         };
 
-        ctx.set_transform(transform);
-        ctx.set_paint(gradient);
-        ctx.fill_rect(&rect);
+        ctx.fill(FillDraw::new(rect, &gradient).with_transform(transform));
     }
 
     #[vello_test]

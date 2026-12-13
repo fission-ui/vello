@@ -4,7 +4,7 @@
 //! Vello GPU glyph rendering backend.
 //!
 //! Provides [`GlyphAtlas`] and the [`GlyphRenderer`](glifo::GlyphRenderer)
-//! implementation for [`Scene`].
+//! implementation that draws glyphs into a [`Scene`].
 //!
 //! Unlike the CPU backend, no local `Pixmap` storage is allocated here — the
 //! GPU renderer owns atlas textures and receives pixel data through the
@@ -12,7 +12,7 @@
 
 use core::ops::RangeInclusive;
 
-use crate::{AtlasId, Resources, Scene};
+use crate::{Clip, FillDraw, Layer, Resources, Scene, StrokeDraw};
 use glifo::atlas::{PendingBitmapUpload, PendingClearRect};
 use glifo::renderer::replay_atlas_commands;
 use glifo::{
@@ -20,18 +20,19 @@ use glifo::{
     GlyphRunBackend, ImageCache,
 };
 use peniko::BlendMode;
-use peniko::color::palette::css::BLACK;
-use peniko::color::{AlphaColor, Srgb};
-use vello_common::kurbo::{Affine, BezPath, Rect};
-use vello_common::multi_atlas::AtlasConfig;
-use vello_common::paint::{Image, ImageSource, PaintType};
+use vello_common::kurbo::{Affine, Stroke};
+use vello_common::multi_atlas::{AtlasConfig, AtlasId};
+use vello_common::paint::ImageSource;
 use vello_common::peniko;
 
-/// Glyph atlas cache for the hybrid (GPU) renderer.
+/// Glyph atlas cache for the GPU renderer.
 #[derive(Debug)]
 pub(crate) struct GlyphAtlasResources {
     pub(crate) glyph_atlas: GlyphAtlas,
-    pub(crate) glyph_renderer: Scene,
+    /// Draws glyphs into the atlas; created when the first glyph is drawn.
+    glyph_renderer: Option<Scene>,
+    /// Size of the atlas pages, which is also the size of `glyph_renderer`.
+    atlas_size: (u16, u16),
 }
 
 impl GlyphAtlasResources {
@@ -42,7 +43,8 @@ impl GlyphAtlasResources {
     ) -> Self {
         Self {
             glyph_atlas: GlyphAtlas::with_config(eviction_config),
-            glyph_renderer: Scene::new(atlas_width, atlas_height),
+            glyph_renderer: None,
+            atlas_size: (atlas_width, atlas_height),
         }
     }
 
@@ -80,15 +82,18 @@ impl Resources {
             glyph_resources
                 .glyph_atlas
                 .replay_pending_atlas_commands(|recorder| {
-                    glyph_resources.glyph_renderer.reset();
+                    let (width, height) = glyph_resources.atlas_size;
+                    let glyph_renderer = glyph_resources
+                        .glyph_renderer
+                        .get_or_insert_with(|| Scene::new(width, height));
+                    glyph_renderer.reset();
                     replay_atlas_commands(
                         &mut recorder.commands,
-                        &mut glyph_resources.glyph_renderer,
+                        &mut GlyphTarget {
+                            scene: glyph_renderer,
+                        },
                     );
-                    f(
-                        &glyph_resources.glyph_renderer,
-                        AtlasId::new(recorder.page_index),
-                    )
+                    f(glyph_renderer, AtlasId::new(recorder.page_index))
                 })?;
         }
 
@@ -116,6 +121,7 @@ impl Resources {
         const PADDING: u16 = GLYPH_PADDING;
 
         if let Some(glyph_resources) = self.glyph_resources.as_mut() {
+            // TODO: An upload error drops all remaining pending uploads.
             for upload in glyph_resources.glyph_atlas.drain_pending_uploads() {
                 let resource = self.image_cache.get(upload.image_id).unwrap();
                 let dst_x = resource.offset[0] + PADDING;
@@ -135,6 +141,7 @@ impl Resources {
         self.glyph_prep_cache.maintain();
         if let Some(glyph_resources) = self.glyph_resources.as_mut() {
             glyph_resources.maintain(&mut self.image_cache);
+            // TODO: A clear error drops pending clears after their slots were deallocated.
             for rect in glyph_resources.glyph_atlas.drain_pending_clear_rects() {
                 clear_rect(backend, &rect)?;
             }
@@ -144,84 +151,22 @@ impl Resources {
     }
 }
 
-/// [`DrawSink`] for the hybrid [`Scene`].
-impl DrawSink for Scene {
-    #[inline]
-    fn set_transform(&mut self, t: Affine) {
-        Self::set_transform(self, t);
-    }
-
-    #[inline]
-    fn set_paint(&mut self, paint: glifo::AtlasPaint) {
-        Self::set_paint(self, paint);
-    }
-
-    #[inline]
-    fn set_paint_transform(&mut self, t: Affine) {
-        Self::set_paint_transform(self, t);
-    }
-
-    #[inline]
-    fn fill_path(&mut self, path: &BezPath) {
-        Self::fill_path(self, path);
-    }
-
-    #[inline]
-    fn fill_rect(&mut self, rect: &Rect) {
-        Self::fill_rect(self, rect);
-    }
-
-    #[inline]
-    fn push_clip_layer(&mut self, clip: &BezPath) {
-        Self::push_clip_layer(self, clip);
-    }
-
-    #[inline]
-    fn push_clip_path(&mut self, clip: &BezPath) {
-        Self::push_clip_path(self, clip);
-    }
-
-    #[inline]
-    fn push_blend_layer(&mut self, blend_mode: BlendMode) {
-        Self::push_blend_layer(self, blend_mode);
-    }
-
-    #[inline]
-    fn pop_layer(&mut self) {
-        Self::pop_layer(self);
-    }
-
-    #[inline]
-    fn pop_clip_path(&mut self) {
-        Self::pop_clip_path(self);
-    }
-
-    #[inline]
-    fn width(&self) -> u16 {
-        Self::width(self)
-    }
-
-    #[inline]
-    fn height(&self) -> u16 {
-        Self::height(self)
-    }
-}
-
 #[doc(hidden)]
 #[derive(Debug)]
-pub struct HybridGlyphRunBackend<'a> {
+pub struct GpuGlyphRunBackend<'a> {
     pub(crate) scene: &'a mut Scene,
     pub(crate) resources: &'a mut Resources,
     pub(crate) atlas_cache_enabled: bool,
 }
 
-impl<'a> HybridGlyphRunBackend<'a> {
-    fn render_glyphs<Glyphs>(
+impl<'a> GpuGlyphRunBackend<'a> {
+    fn render_glyphs<Glyphs, R>(
         self,
         run: glifo::GlyphRun<'a>,
         glyphs: Glyphs,
-        render: impl FnOnce(&mut glifo::GlyphRunRenderer<'a, 'a, Glyphs>, &mut Scene),
-    ) where
+        render: impl FnOnce(&mut glifo::GlyphRunRenderer<'a, 'a, Glyphs>, &mut GlyphTarget<'_>) -> R,
+    ) -> R
+    where
         Glyphs: Iterator<Item = Glyph> + Clone,
     {
         let atlas_cacher = if self.atlas_cache_enabled {
@@ -244,34 +189,44 @@ impl<'a> HybridGlyphRunBackend<'a> {
             self.resources.glyph_prep_cache.as_mut(),
             atlas_cacher,
         );
-        render(&mut glyph_run, self.scene);
+        render(&mut glyph_run, &mut GlyphTarget { scene: self.scene })
     }
 }
 
-impl<'a> GlyphRunBackend<'a> for HybridGlyphRunBackend<'a> {
+impl<'a> GlyphRunBackend<'a> for GpuGlyphRunBackend<'a> {
     fn atlas_cache(mut self, enabled: bool) -> Self {
+        assert!(
+            !enabled || cfg!(feature = "full_image_support"),
+            "glyph atlas caching requires the `full_image_support` feature"
+        );
+
         self.atlas_cache_enabled = enabled;
         self
     }
 
-    fn fill_glyphs<Glyphs>(self, run: glifo::GlyphRun<'a>, glyphs: Glyphs)
+    fn fill_glyphs<Glyphs>(
+        self,
+        run: glifo::GlyphRun<'a>,
+        glyphs: Glyphs,
+    ) -> Result<(), glifo::GlyphRenderError>
     where
         Glyphs: Iterator<Item = Glyph> + Clone,
     {
-        self.render_glyphs(run, glyphs, |glyph_run, scene| glyph_run.fill_glyphs(scene));
+        self.render_glyphs(run, glyphs, |glyph_run, scene| glyph_run.fill_glyphs(scene))
     }
 
-    fn stroke_glyphs<Glyphs>(self, run: glifo::GlyphRun<'a>, glyphs: Glyphs)
+    fn stroke_glyphs<Glyphs>(
+        self,
+        run: glifo::GlyphRun<'a>,
+        stroke: &Stroke,
+        glyphs: Glyphs,
+    ) -> Result<(), glifo::GlyphRenderError>
     where
         Glyphs: Iterator<Item = Glyph> + Clone,
     {
         self.render_glyphs(run, glyphs, |glyph_run, scene| {
-            let stroke_adjustment = glyph_run.stroke_adjustment();
-            let original_width = scene.stroke().width;
-            scene.stroke_mut().width *= stroke_adjustment;
-            glyph_run.stroke_glyphs(scene);
-            scene.stroke_mut().width = original_width;
-        });
+            glyph_run.stroke_glyphs(stroke, scene)
+        })
     }
 
     fn render_decoration<Glyphs>(
@@ -293,53 +248,66 @@ impl<'a> GlyphRunBackend<'a> for HybridGlyphRunBackend<'a> {
 }
 
 /// A glyph run builder.
-pub type GlyphRunBuilder<'a> = glifo::GlyphRunBuilder<'a, HybridGlyphRunBackend<'a>>;
+pub type GlyphRunBuilder<'a> = glifo::GlyphRunBuilder<'a, GpuGlyphRunBackend<'a>>;
 
-impl glifo::GlyphRenderer for Scene {
-    type SavedState = vello_common::render_state::RenderState;
+#[derive(Debug)]
+pub(crate) struct GlyphTarget<'a> {
+    scene: &'a mut Scene,
+}
 
+impl DrawSink for GlyphTarget<'_> {
     #[inline]
-    fn save_state(&mut self) -> Self::SavedState {
-        self.save_current_state()
+    fn fill(&mut self, draw: FillDraw<'_>) {
+        self.scene.fill(draw);
     }
 
     #[inline]
-    fn restore_state(&mut self, state: Self::SavedState) {
-        Self::restore_state(self, state);
+    fn push_clip_layer(&mut self, clip: Clip<'_>, transform: Affine) {
+        let layer = Layer::default().with_clip(clip);
+        self.scene.push_layer(layer, transform);
     }
 
     #[inline]
-    fn stroke_path(&mut self, path: &BezPath) {
-        Self::stroke_path(self, path);
+    fn push_clip(&mut self, clip: Clip<'_>, transform: Affine) {
+        self.scene.push_clip(clip, transform);
     }
 
     #[inline]
-    fn set_paint_image(&mut self, image: Image) {
-        self.set_paint(image);
+    fn push_blend_layer(&mut self, blend_mode: BlendMode) {
+        let layer = Layer::default().with_blend_mode(blend_mode);
+        self.scene.push_layer(layer, Affine::IDENTITY);
     }
 
     #[inline]
-    fn set_tint(&mut self, tint: Option<vello_common::paint::Tint>) {
-        Self::set_tint(self, tint);
+    fn pop_layer(&mut self) {
+        self.scene.pop_layer();
     }
 
     #[inline]
-    fn get_context_color(&self) -> AlphaColor<Srgb> {
-        let paint = self.paint().clone();
-        match paint {
-            PaintType::Solid(s) => s,
-            _ => BLACK,
-        }
+    fn pop_clip(&mut self) {
+        self.scene.pop_clip();
     }
 
     #[inline]
-    fn current_paint(&self) -> &PaintType {
-        self.paint()
+    fn width(&self) -> u16 {
+        self.scene.width()
+    }
+
+    #[inline]
+    fn height(&self) -> u16 {
+        self.scene.height()
+    }
+}
+
+impl glifo::GlyphRenderer for GlyphTarget<'_> {
+    #[inline]
+    fn stroke(&mut self, draw: StrokeDraw<'_>) {
+        self.scene.stroke(draw);
     }
 
     #[inline]
     fn atlas_image_source(&self, atlas_slot: &AtlasSlot) -> ImageSource {
-        ImageSource::opaque_id(atlas_slot.image_id)
+        ImageSource::Atlas(atlas_slot.image_id)
     }
 
     #[inline]
