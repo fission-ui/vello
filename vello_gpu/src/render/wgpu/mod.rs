@@ -18,6 +18,9 @@
 only break in edge cases, and some of them are also only related to conversions from f64 to f32."
 )]
 
+mod strip_upload;
+mod texture_upload;
+
 use crate::draw::{EXTERNAL_TEXTURE_SLOT_COUNT, ExternalTextureBindings, ExternalTextureRun};
 use crate::render::common::IMAGE_PADDING;
 use crate::util::RangedSlice;
@@ -163,6 +166,8 @@ pub struct Renderer {
     dummy_image_cache: Option<ImageCache>,
     schedule_storage: ScheduleStorage,
     scratch_buffers: ScratchBuffers,
+    /// CPU staging for one batched strip upload per render.
+    strip_upload_data: Vec<GpuStrip>,
     layers_config: LayersConfig,
     #[cfg(feature = "text")]
     atlas_clear_scratch: Vec<u8>,
@@ -212,6 +217,7 @@ impl Renderer {
             dummy_image_cache: Some(ImageCache::new_dummy()),
             schedule_storage: ScheduleStorage::default(),
             scratch_buffers: ScratchBuffers::default(),
+            strip_upload_data: Vec::new(),
             layers_config: layer_config,
             #[cfg(feature = "text")]
             atlas_clear_scratch: Vec::new(),
@@ -462,6 +468,36 @@ impl Renderer {
             current_allocations,
             self.layers_config.max_textures,
         )?;
+        let required_strip_upload_size = schedule
+            .strip_upload_size(&self.schedule_storage.buffers, root_output_target)
+            .unwrap_or(u64::MAX);
+        let batch_strip_uploads = required_strip_upload_size <= device.limits().max_buffer_size;
+        self.strip_upload_data.clear();
+        if batch_strip_uploads {
+            schedule.collect_strip_upload_data(
+                &self.schedule_storage.buffers,
+                root_output_target,
+                &mut self.strip_upload_data,
+            );
+            debug_assert_eq!(
+                self.strip_upload_data.len() * size_of::<GpuStrip>(),
+                usize::try_from(required_strip_upload_size).unwrap(),
+                "scheduled strip upload size must match the collected strip data"
+            );
+            self.programs
+                .allocate_strips_buffer_for_frame(device, required_strip_upload_size);
+            if !self.strip_upload_data.is_empty() {
+                let mut mapped = self
+                    .programs
+                    .resources
+                    .strips_buffer
+                    .slice(..required_strip_upload_size)
+                    .get_mapped_range_mut();
+                mapped.copy_from_slice(bytemuck::cast_slice(&self.strip_upload_data));
+                drop(mapped);
+                self.programs.resources.strips_buffer.unmap();
+            }
+        }
         self.programs
             .prepare_intermediate_textures(device, queue, &schedule);
         // TODO: For the time being, we upload the entire alpha buffer as one big chunk. As a future
@@ -470,6 +506,7 @@ impl Renderer {
         self.programs.prepare(
             device,
             queue,
+            encoder,
             &mut self.gradient_cache,
             &self.encoded_paints,
             &mut scene.strip_storage.borrow_mut().alphas,
@@ -488,6 +525,7 @@ impl Renderer {
             texture_bindings,
             external_texture_bind_groups: HashMap::new(),
             scratch_buffers: &mut self.scratch_buffers,
+            strip_upload_offset: batch_strip_uploads.then_some(0),
             root_load_op: wgpu::LoadOp::Load,
         };
 
@@ -502,6 +540,16 @@ impl Renderer {
         .unwrap_or_else(|error| match error {});
 
         ctx.finish_root_clear();
+        let strip_upload_offset = ctx.strip_upload_offset;
+        drop(ctx);
+
+        if batch_strip_uploads {
+            debug_assert_eq!(
+                strip_upload_offset,
+                Some(required_strip_upload_size),
+                "scheduled strip ranges must match the collected strip data"
+            );
+        }
 
         self.gradient_cache.maintain();
 
@@ -1785,6 +1833,25 @@ impl Programs {
         })
     }
 
+    fn create_mapped_strips_buffer(device: &Device, required_strips_size: u64) -> Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Strips Buffer"),
+            size: required_strips_size,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: true,
+        })
+    }
+
+    fn allocate_strips_buffer_for_frame(&mut self, device: &Device, required_size: u64) {
+        if required_size == 0 {
+            return;
+        }
+
+        // Map a fresh frame buffer once so its strip data never has to pass through
+        // GPUQueue::write_buffer, which can block on software WebGPU devices under load.
+        self.resources.strips_buffer = Self::create_mapped_strips_buffer(device, required_size);
+    }
+
     fn create_intermediate_texture(
         device: &Device,
         size: SizeU16,
@@ -2184,6 +2251,7 @@ impl Programs {
         &mut self,
         device: &Device,
         queue: &Queue,
+        encoder: &mut CommandEncoder,
         gradient_cache: &mut GradientRampCache,
         encoded_paints: &[GpuEncodedPaint],
         alphas: &mut Vec<u8>,
@@ -2197,13 +2265,13 @@ impl Programs {
         self.maybe_resize_filter_tex(device, resource_texture_dimension_2d, filter_context);
         self.maybe_update_config_buffer(queue, resource_texture_dimension_2d, new_render_size);
 
-        self.upload_alpha_texture(queue, alphas);
-        self.upload_encoded_paints_texture(queue, encoded_paints);
-        self.upload_filter_texture(queue, filter_context);
+        self.upload_alpha_texture(device, encoder, alphas);
+        self.upload_encoded_paints_texture(device, encoder, encoded_paints);
+        self.upload_filter_texture(device, encoder, filter_context);
 
         if gradient_cache.has_changed() {
             self.maybe_resize_gradient_tex(device, resource_texture_dimension_2d, gradient_cache);
-            self.upload_gradient_texture(queue, gradient_cache);
+            self.upload_gradient_texture(device, encoder, gradient_cache);
             gradient_cache.mark_synced();
         }
     }
@@ -2417,7 +2485,12 @@ impl Programs {
     }
 
     /// Upload alpha data to the texture.
-    fn upload_alpha_texture(&mut self, queue: &Queue, alphas: &mut Vec<u8>) {
+    fn upload_alpha_texture(
+        &mut self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        alphas: &mut Vec<u8>,
+    ) {
         if alphas.is_empty() {
             return;
         }
@@ -2431,21 +2504,14 @@ impl Programs {
         // Temporarily pad the length of the alphas to the texture size before uploading.
         alphas.resize(total_size, 0);
 
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.resources.alphas_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        texture_upload::copy_from_mapped_staging(
+            device,
+            encoder,
+            &self.resources.alphas_texture,
+            wgpu::Origin3d::ZERO,
             alphas,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                // 16 bytes per RGBA32Uint texel (4 u32s × 4 bytes each), which is equivalent to
-                // a bit shift of 4.
-                bytes_per_row: Some(texture_width << 4),
-                rows_per_image: Some(texture_height),
-            },
+            texture_width << 4,
+            texture_height,
             Extent3d {
                 width: texture_width,
                 height: texture_height,
@@ -2458,26 +2524,25 @@ impl Programs {
     }
 
     /// Upload encoded paints to the texture.
-    fn upload_encoded_paints_texture(&mut self, queue: &Queue, encoded_paints: &[GpuEncodedPaint]) {
+    fn upload_encoded_paints_texture(
+        &mut self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        encoded_paints: &[GpuEncodedPaint],
+    ) {
         let encoded_paints_texture = &self.resources.encoded_paints_texture;
         let encoded_paints_texture_width = encoded_paints_texture.width();
         let encoded_paints_texture_height = encoded_paints_texture.height();
 
         GpuEncodedPaint::serialize_to_buffer(encoded_paints, &mut self.encoded_paints_data);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: encoded_paints_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        texture_upload::copy_from_mapped_staging(
+            device,
+            encoder,
+            encoded_paints_texture,
+            wgpu::Origin3d::ZERO,
             &self.encoded_paints_data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                // 16 bytes per RGBA32Uint texel (4 u32s × 4 bytes each), equivalent to bit shift of 4
-                bytes_per_row: Some(encoded_paints_texture_width << 4),
-                rows_per_image: Some(encoded_paints_texture_height),
-            },
+            encoded_paints_texture_width << 4,
+            encoded_paints_texture_height,
             Extent3d {
                 width: encoded_paints_texture_width,
                 height: encoded_paints_texture_height,
@@ -2486,7 +2551,12 @@ impl Programs {
         );
     }
 
-    fn upload_filter_texture(&mut self, queue: &Queue, filter_context: &FilterContext) {
+    fn upload_filter_texture(
+        &mut self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        filter_context: &FilterContext,
+    ) {
         if filter_context.is_empty() {
             return;
         }
@@ -2496,19 +2566,14 @@ impl Programs {
         let height = filter_texture.height();
 
         filter_context.serialize_to_buffer(&mut self.filter_data);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: filter_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        texture_upload::copy_from_mapped_staging(
+            device,
+            encoder,
+            filter_texture,
+            wgpu::Origin3d::ZERO,
             &self.filter_data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width << 4),
-                rows_per_image: Some(height),
-            },
+            width << 4,
+            height,
             Extent3d {
                 width,
                 height,
@@ -2518,7 +2583,12 @@ impl Programs {
     }
 
     /// Upload gradient data to the texture.
-    fn upload_gradient_texture(&mut self, queue: &Queue, gradient_cache: &mut GradientRampCache) {
+    fn upload_gradient_texture(
+        &mut self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        gradient_cache: &mut GradientRampCache,
+    ) {
         let gradient_texture = &self.resources.gradient_texture;
         let gradient_texture_width = gradient_texture.width();
         let gradient_texture_height = gradient_texture.height();
@@ -2532,20 +2602,14 @@ impl Programs {
             let old_luts_len = luts.len();
             luts.resize(total_capacity, 0);
 
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: gradient_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
+            texture_upload::copy_from_mapped_staging(
+                device,
+                encoder,
+                gradient_texture,
+                wgpu::Origin3d::ZERO,
                 &luts,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    // 4 bytes per RGBA8 pixel
-                    bytes_per_row: Some(gradient_texture_width << 2),
-                    rows_per_image: Some(gradient_texture_height),
-                },
+                gradient_texture_width << 2,
+                gradient_texture_height,
                 Extent3d {
                     width: gradient_texture_width,
                     height: gradient_texture_height,
@@ -2566,7 +2630,7 @@ impl Programs {
         queue: &Queue,
         opaque_strips: &[GpuStrip],
         alpha_strips: RangedSlice<'_, GpuStrip>,
-    ) {
+    ) -> core::ops::Range<u64> {
         let opaque_len = size_of_val(opaque_strips) as u64;
         let alpha_len = (alpha_strips.len() * size_of::<GpuStrip>()) as u64;
         let total_len = opaque_len + alpha_len;
@@ -2590,6 +2654,7 @@ impl Programs {
                 .copy_from_slice(bytes);
             offset += bytes.len();
         }
+        0..total_len
     }
 }
 
@@ -2605,6 +2670,7 @@ struct RendererContext<'a> {
     texture_bindings: &'a TextureBindings,
     external_texture_bind_groups: HashMap<ExternalTextureBindings, BindGroup>,
     scratch_buffers: &'a mut ScratchBuffers,
+    strip_upload_offset: Option<u64>,
     root_load_op: wgpu::LoadOp<wgpu::Color>,
 }
 
@@ -2698,15 +2764,18 @@ impl RendererContext<'_> {
         if opaque_count == 0 && alpha_count == 0 {
             return;
         }
-        // TODO: We currently allocate a new strips buffer for each render pass. A more efficient
-        // approach would be to re-use buffers or slices of a larger buffer.
+        // Oversized schedules use the per-pass fallback; normal schedules share one frame buffer.
         // Create bind groups for all external textures used by this pass.
         for run in external_texture_runs {
             self.external_texture_bind_group_for_textures(run.bindings);
         }
 
-        self.programs
-            .upload_strip_pair(self.device, self.queue, opaque_strips, alpha_strips);
+        let vertex_buffer_range = if let Some(offset) = self.strip_upload_offset.as_mut() {
+            strip_upload::reserve_strip_pair(offset, opaque_strips, alpha_strips)
+        } else {
+            self.programs
+                .upload_strip_pair(self.device, self.queue, opaque_strips, alpha_strips)
+        };
         let opaque_count = opaque_count as u32;
         let alpha_count = alpha_count as u32;
 
@@ -2799,7 +2868,13 @@ impl RendererContext<'_> {
         render_pass.set_bind_group(0, bind_group, &[]);
         render_pass.set_bind_group(2, &self.programs.resources.encoded_paints_bind_group, &[]);
         render_pass.set_bind_group(3, &self.programs.resources.gradient_bind_group, &[]);
-        render_pass.set_vertex_buffer(0, self.programs.resources.strips_buffer.slice(..));
+        render_pass.set_vertex_buffer(
+            0,
+            self.programs
+                .resources
+                .strips_buffer
+                .slice(vertex_buffer_range),
+        );
 
         let draw_strip_runs = |render_pass: &mut wgpu::RenderPass<'_>, first_instance, count| {
             if external_texture_runs.is_empty() {
